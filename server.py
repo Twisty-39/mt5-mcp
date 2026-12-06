@@ -1,0 +1,1451 @@
+import json
+import math
+import re
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+import MetaTrader5 as mt5
+from mcp.server.fastmcp import FastMCP
+
+mcp = FastMCP("mt5-readonly")
+
+# === PENGATURAN ZONA WAKTU ===
+DEFAULT_BROKER_UTC_OFFSET = 2
+LOCAL_UTC_OFFSET = 7  # Waktu Bandung / WIB (UTC+7)
+LOCAL_TZ_LABEL = "WIB"
+WIB_TZ = timezone(timedelta(hours=LOCAL_UTC_OFFSET))
+
+NEWS_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+DEFAULT_NEWS_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "All"]
+DEFAULT_CALM_PAIRS = ["EURUSD", "AUDUSD", "USDCAD", "USDJPY", "GBPUSD"]
+REFERENCE_OFFSET_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"]
+CENT_CURRENCIES = {"USC", "EUC", "GBC", "CENT", "USX"}
+DEFAULT_RISK_PERCENT = 5.0
+INVERSE_ECONOMIC_KEYWORDS = ("unemployment", "jobless", "claims", "claimant")
+SPEECH_EVENT_KEYWORDS = (
+    "speaks",
+    "speech",
+    "press conference",
+    "statement",
+    "minutes",
+    "testifies",
+    "testimony",
+    "hearing",
+    "projections",
+    "assessment",
+    "outlook",
+)
+
+TIMEFRAMES = {
+    "M1": mt5.TIMEFRAME_M1,
+    "M5": mt5.TIMEFRAME_M5,
+    "M15": mt5.TIMEFRAME_M15,
+    "M30": mt5.TIMEFRAME_M30,
+    "H1": mt5.TIMEFRAME_H1,
+    "H4": mt5.TIMEFRAME_H4,
+    "D1": mt5.TIMEFRAME_D1,
+}
+
+# Cache in-memory untuk offset broker & feed berita
+_LAST_SERVER_NAME: str | None = None
+_OFFSET_CACHE: dict = {"server": None, "offset": None, "method": None, "ts": 0.0}
+_NEWS_CACHE: dict = {"data": None, "ts": 0.0}
+_OFFSET_TTL_SEC = 1800  # 30 menit
+_NEWS_TTL_SEC = 900     # 15 menit
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
+    """Cari tanggal ke-n untuk hari tertentu (0=Senin .. 6=Minggu) di bulan tersebut."""
+    first = date(year, month, 1)
+    delta = (weekday - first.weekday()) % 7
+    return first + timedelta(days=delta + (n - 1) * 7)
+
+
+def _us_dst_active(dt_utc: datetime) -> bool:
+    """True jika waktu UTC berada dalam periode US Daylight Saving Time (EDT)."""
+    if dt_utc.tzinfo is None:
+        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+    else:
+        dt_utc = dt_utc.astimezone(timezone.utc)
+    year = dt_utc.year
+    # Mulai: Minggu ke-2 Maret pukul 02:00 EST (07:00 UTC)
+    dst_start_date = _nth_weekday_of_month(year, 3, 6, 2)
+    dst_start = datetime(year, 3, dst_start_date.day, 7, 0, 0, tzinfo=timezone.utc)
+    # Berakhir: Minggu ke-1 November pukul 02:00 EDT (06:00 UTC)
+    dst_end_date = _nth_weekday_of_month(year, 11, 6, 1)
+    dst_end = datetime(year, 11, dst_end_date.day, 6, 0, 0, tzinfo=timezone.utc)
+    return dst_start <= dt_utc < dst_end
+
+
+def _ny_utc_offset(dt_utc: datetime) -> int:
+    return -4 if _us_dst_active(dt_utc) else -5
+
+
+def _is_forex_market_open(dt_utc: datetime | None = None) -> bool:
+    """Cek apakah pasar forex global (berbasis waktu New York) sedang buka."""
+    now_utc = dt_utc or datetime.now(timezone.utc)
+    ny_offset = _ny_utc_offset(now_utc)
+    dt_ny = now_utc + timedelta(hours=ny_offset)
+    wd = dt_ny.weekday()  # 0=Mon .. 6=Sun
+    hm = (dt_ny.hour, dt_ny.minute)
+    if wd in (0, 1, 2, 3):
+        return True
+    if wd == 4:
+        return hm < (16, 55)
+    if wd == 6:
+        return hm >= (17, 5)
+    return False
+
+
+def _last_friday_forex_close_utc(dt_utc: datetime) -> datetime:
+    """Cari waktu penutupan pasar forex Jumat terakhir (17:00 NY) dalam UTC."""
+    ny_offset = _ny_utc_offset(dt_utc)
+    dt_ny = dt_utc + timedelta(hours=ny_offset)
+    days_since_fri = (dt_ny.weekday() - 4) % 7
+    cand_date = dt_ny.date() - timedelta(days=days_since_fri)
+    if days_since_fri == 0 and (dt_ny.hour, dt_ny.minute) < (17, 0):
+        cand_date -= timedelta(days=7)
+
+    # Estimasi awal UTC, lalu pastikan offset NY akurat untuk tanggal Jumat tersebut
+    approx_utc = datetime(cand_date.year, cand_date.month, cand_date.day, 17, 0, tzinfo=timezone.utc) - timedelta(hours=ny_offset)
+    exact_ny_offset = _ny_utc_offset(approx_utc)
+    return datetime(cand_date.year, cand_date.month, cand_date.day, 17, 0, tzinfo=timezone.utc) - timedelta(hours=exact_ny_offset)
+
+
+def _reset_offset_cache() -> None:
+    _OFFSET_CACHE.update({"server": None, "offset": None, "method": None, "ts": 0.0})
+
+
+def _ensure_mt5() -> str | None:
+    """Pastikan koneksi ke MT5 Terminal aktif dan otomatis reconnect bila perlu."""
+    global _LAST_SERVER_NAME
+    term = mt5.terminal_info()
+    acc = mt5.account_info()
+    if term is None or acc is None:
+        mt5.shutdown()
+        if not mt5.initialize():
+            return f"Gagal konek ke MT5: {mt5.last_error()}. Pastikan aplikasi MT5 sedang terbuka."
+        acc = mt5.account_info()
+
+    server_name = acc.server if acc else None
+    if server_name != _LAST_SERVER_NAME:
+        _LAST_SERVER_NAME = server_name
+        _reset_offset_cache()
+    return None
+
+
+def _resolve_symbol(symbol: str) -> str | None:
+    """Cari nama simbol persis di broker (mendukung suffix Cent seperti EURUSDc / EURUSDm)."""
+    if mt5.symbol_info(symbol) is not None:
+        return symbol
+    matches = mt5.symbols_get(group=f"*{symbol}*") or []
+    if not matches:
+        return None
+    sym_upper = symbol.upper()
+    prefix_matches = [s for s in matches if s.name.upper().startswith(sym_upper)]
+    pool = prefix_matches if prefix_matches else list(matches)
+    pool.sort(
+        key=lambda s: (
+            0 if s.trade_mode != mt5.SYMBOL_TRADE_MODE_DISABLED else 1,
+            len(s.name),
+            s.name,
+        )
+    )
+    return pool[0].name
+
+
+def _select_symbol(resolved: str) -> str | None:
+    """Pastikan simbol aktif di Market Watch tanpa memicu error bila sudah visible."""
+    info = mt5.symbol_info(resolved)
+    if info is not None and info.visible:
+        return None
+    if not mt5.symbol_select(resolved, True):
+        return (
+            f"Gagal mengaktifkan simbol '{resolved}' di Market Watch (err={mt5.last_error()}). "
+            "Pastikan koneksi MT5 hijau; jika Market Watch penuh karena 'Show All', klik kanan -> Hide All lalu tambah pair utama saja."
+        )
+    return None
+
+
+def _get_valid_tick(symbol: str, retries: int = 5, delay: float = 0.15):
+    resolved = _resolve_symbol(symbol)
+    if resolved is None:
+        return None, None, None, f"Simbol '{symbol}' tidak ditemukan. Cek nama pastinya dengan search_symbols."
+    if err := _select_symbol(resolved):
+        return None, None, resolved, err
+    tick = None
+    for _ in range(retries):
+        tick = mt5.symbol_info_tick(resolved)
+        if tick is not None and tick.bid > 0 and tick.ask > 0:
+            break
+        time.sleep(delay)
+    info = mt5.symbol_info(resolved)
+    if tick is None or info is None or tick.bid == 0:
+        return None, None, resolved, f"Tick untuk '{resolved}' belum tersedia (0.0). Pastikan simbol tampil di Market Watch MT5."
+    return tick, info, resolved, None
+
+
+def _detect_broker_utc_offset(force: bool = False) -> tuple[int, str]:
+    """Deteksi otomatis selisih jam server MT5 broker terhadap UTC (tanpa perlu menunggu hari Senin)."""
+    acc = mt5.account_info()
+    server_name = acc.server if acc else None
+    now_ts = time.time()
+
+    if (
+        not force
+        and _OFFSET_CACHE["offset"] is not None
+        and _OFFSET_CACHE["server"] == server_name
+        and (now_ts - _OFFSET_CACHE["ts"]) < _OFFSET_TTL_SEC
+    ):
+        return _OFFSET_CACHE["offset"], _OFFSET_CACHE["method"]
+
+    now_utc = datetime.now(timezone.utc)
+    market_open = _is_forex_market_open(now_utc)
+    close_utc = _last_friday_forex_close_utc(now_utc)
+
+    detected_offset = DEFAULT_BROKER_UTC_OFFSET
+    method = "default_fallback"
+
+    for base in REFERENCE_OFFSET_PAIRS:
+        sym = _resolve_symbol(base)
+        if not sym:
+            continue
+        if _select_symbol(sym) is not None:
+            continue
+        tick = mt5.symbol_info_tick(sym)
+        if tick is None or tick.time <= 0:
+            time.sleep(0.1)
+            tick = mt5.symbol_info_tick(sym)
+        if tick is None or tick.time <= 0:
+            continue
+
+        if market_open:
+            diff_hours = (tick.time - now_utc.timestamp()) / 3600.0
+            cand = round(diff_hours)
+            if -12 <= cand <= 14 and abs(diff_hours - cand) < 0.25:
+                detected_offset = cand
+                method = f"auto_live_tick ({sym})"
+                break
+        else:
+            diff_hours = (tick.time - close_utc.timestamp()) / 3600.0
+            cand = round(diff_hours)
+            if -12 <= cand <= 14 and abs(diff_hours - cand) < 0.35:
+                detected_offset = cand
+                method = f"auto_friday_close ({sym})"
+                break
+
+    _OFFSET_CACHE.update(
+        {"server": server_name, "offset": detected_offset, "method": method, "ts": now_ts}
+    )
+    return detected_offset, method
+
+
+def _to_utc(mt5_timestamp: int, broker_offset: int | None = None) -> datetime:
+    if broker_offset is None:
+        broker_offset, _ = _detect_broker_utc_offset()
+    return datetime.fromtimestamp(int(mt5_timestamp), tz=timezone.utc) - timedelta(hours=broker_offset)
+
+
+def _to_local_str(mt5_timestamp: int, fmt: str = "%Y-%m-%d %H:%M", broker_offset: int | None = None) -> str:
+    dt_local = _to_utc(mt5_timestamp, broker_offset) + timedelta(hours=LOCAL_UTC_OFFSET)
+    return f"{dt_local.strftime(fmt)} {LOCAL_TZ_LABEL}"
+
+
+def _calc_ema(values: list[float], period: int) -> float | None:
+    if len(values) < period:
+        return None
+    k = 2 / (period + 1)
+    ema = sum(values[:period]) / period
+    for v in values[period:]:
+        ema = v * k + ema * (1 - k)
+    return round(ema, 5)
+
+
+def _calc_rsi(values: list[float], period: int = 14) -> float | None:
+    if len(values) <= period:
+        return None
+    deltas = [values[i] - values[i - 1] for i in range(1, len(values))]
+    gains = [max(d, 0.0) for d in deltas]
+    losses = [max(-d, 0.0) for d in deltas]
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for g, l in zip(gains[period:], losses[period:]):
+        avg_gain = (avg_gain * (period - 1) + g) / period
+        avg_loss = (avg_loss * (period - 1) + l) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100 - (100 / (1 + rs)), 2)
+
+
+def _calc_atr(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float | None:
+    if len(closes) <= period:
+        return None
+    trs = [
+        max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+        for i in range(1, len(closes))
+    ]
+    atr = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        atr = (atr * (period - 1) + tr) / period
+    return round(atr, 5)
+
+
+def _is_cent_account(acc) -> bool:
+    if acc is None:
+        return False
+    cur = (acc.currency or "").upper()
+    srv = (acc.server or "").lower()
+    return cur in CENT_CURRENCIES or "cent" in srv
+
+
+def _fetch_raw_news() -> tuple[list[dict] | None, str | None]:
+    """Ambil data kalender ekonomi mingguan dengan cache 15 menit agar aman dari rate limit."""
+    now_ts = time.time()
+    if _NEWS_CACHE["data"] is not None and (now_ts - _NEWS_CACHE["ts"]) < _NEWS_TTL_SEC:
+        return _NEWS_CACHE["data"], None
+
+    try:
+        req = urllib.request.Request(NEWS_FEED_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, list):
+            raise ValueError("Format feed kalender tidak berupa list JSON.")
+        _NEWS_CACHE.update({"data": data, "ts": now_ts})
+        return data, None
+    except Exception as exc:
+        if _NEWS_CACHE["data"] is not None:
+            return _NEWS_CACHE["data"], f"Menggunakan cache berita lama karena gagal refresh: {exc}"
+        return None, f"Gagal mengambil kalender ekonomi: {exc}"
+
+
+def _classify_trend(price: float, ema20: float | None, ema50: float | None) -> str:
+    if ema20 is None or ema50 is None:
+        return "UNKNOWN"
+    if price > ema20 > ema50:
+        return "BULLISH"
+    if price < ema20 < ema50:
+        return "BEARISH"
+    return "SIDEWAYS"
+
+
+def _trade_mode_label(mode: int) -> str:
+    if mode == mt5.ACCOUNT_TRADE_MODE_DEMO:
+        return "DEMO"
+    if mode == mt5.ACCOUNT_TRADE_MODE_CONTEST:
+        return "CONTEST"
+    if mode == mt5.ACCOUNT_TRADE_MODE_REAL:
+        return "REAL"
+    return str(mode)
+
+
+def _extract_symbol_currencies(symbol: str) -> tuple[str, str]:
+    """Ekstrak pasangan mata uang (base, quote) dari nama simbol broker."""
+    cleaned = re.sub(r"[^A-Za-z]", "", (symbol or "").upper())
+    if cleaned.startswith("GOLD"):
+        return "XAU", "USD"
+    if cleaned.startswith("SILVER"):
+        return "XAG", "USD"
+    if len(cleaned) >= 6:
+        return cleaned[:3], cleaned[3:6]
+    if len(cleaned) >= 3:
+        return cleaned[:3], "USD"
+    return cleaned, "USD"
+
+
+def _parse_numeric_value(val: str | None) -> float | None:
+    """Parse angka kalender ekonomi seperti '4.25%', '-0.1%', '185K', '1.2M', '3.4B'."""
+    if not val:
+        return None
+    s = str(val).strip().replace(",", "").replace("$", "").replace("%", "").replace("<", "").replace(">", "")
+    if not s:
+        return None
+    mult = 1.0
+    suffix = s[-1].upper()
+    if suffix in ("K", "M", "B", "T"):
+        mult = {"K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[suffix]
+        s = s[:-1].strip()
+    try:
+        return float(s) * mult
+    except ValueError:
+        return None
+
+
+def _classify_news_event(ev: dict, now_wib: datetime) -> dict | None:
+    """Klasifikasikan satu item berita ekonomi (tipe, bias ekspektasi, fase waktu, zona bahaya)."""
+    date_str = ev.get("date")
+    if not date_str:
+        return None
+    try:
+        dt_parsed = datetime.fromisoformat(date_str)
+    except ValueError:
+        return None
+    if dt_parsed.tzinfo is None:
+        dt_parsed = dt_parsed.replace(tzinfo=timezone.utc)
+    dt_wib = dt_parsed.astimezone(WIB_TZ)
+    dt_utc = dt_wib.astimezone(timezone.utc)
+
+    currency = (ev.get("country") or "").strip()
+    impact = (ev.get("impact") or "").strip().capitalize()
+    title = (ev.get("title") or "").strip()
+    forecast_str = (ev.get("forecast") or "").strip()
+    previous_str = (ev.get("previous") or "").strip()
+
+    minutes_from_now = round((dt_wib - now_wib).total_seconds() / 60.0)
+    forecast_num = _parse_numeric_value(forecast_str)
+    prev_num = _parse_numeric_value(previous_str)
+
+    title_lower = title.lower()
+    if forecast_num is not None or prev_num is not None:
+        event_type = "NUMERIC"
+    elif any(kw in title_lower for kw in SPEECH_EVENT_KEYWORDS):
+        event_type = "SPEECH"
+    else:
+        event_type = "QUALITATIVE"
+
+    if forecast_num is not None and prev_num is not None:
+        diff = forecast_num - prev_num
+        if abs(diff) < 1e-9:
+            expected_currency_bias = "NEUTRAL"
+        else:
+            is_inverse = any(kw in title_lower for kw in INVERSE_ECONOMIC_KEYWORDS)
+            bullish = (diff < 0) if is_inverse else (diff > 0)
+            expected_currency_bias = "BULLISH" if bullish else "BEARISH"
+    else:
+        expected_currency_bias = "UNKNOWN"
+
+    if -5 <= minutes_from_now <= 5:
+        phase = "RELEASE_SHOCK"
+    elif 5 < minutes_from_now <= 90:
+        phase = "PRE_NEWS"
+    elif -60 <= minutes_from_now < -5:
+        phase = "POST_NEWS_WINDOW"
+    elif 90 < minutes_from_now <= 240:
+        phase = "UPCOMING_SOON"
+    else:
+        phase = "DISTANT"
+
+    return {
+        "time_wib": dt_wib.strftime("%Y-%m-%d %H:%M WIB"),
+        "dt_utc": dt_utc,
+        "dt_wib": dt_wib,
+        "currency": currency,
+        "impact": impact,
+        "title": title,
+        "event_type": event_type,
+        "forecast": forecast_str,
+        "previous": previous_str,
+        "expected_currency_bias": expected_currency_bias,
+        "minutes_from_now": minutes_from_now,
+        "phase": phase,
+        "shock_zone": impact == "High" and -5 <= minutes_from_now <= 5,
+        "danger_zone": impact == "High" and -5 <= minutes_from_now <= 15,
+    }
+
+
+def _public_news_item(item: dict) -> dict:
+    """Buang field datetime internal agar aman diserialisasi menjadi JSON oleh FastMCP."""
+    return {k: v for k, v in item.items() if k not in ("dt_utc", "dt_wib")}
+
+
+def _map_currency_bias_to_pair(currency: str, ccy_bias: str, base_ccy: str, quote_ccy: str) -> str:
+    """Konversi bias mata uang tunggal (BULLISH/BEARISH) ke arah pair (base/quote)."""
+    if ccy_bias not in ("BULLISH", "BEARISH"):
+        return "NEUTRAL"
+    ccy = (currency or "").upper()
+    if ccy == base_ccy.upper():
+        return ccy_bias
+    if ccy == quote_ccy.upper():
+        return "BEARISH" if ccy_bias == "BULLISH" else "BULLISH"
+    return "NEUTRAL"
+
+
+def _compute_position_sizing(
+    resolved: str,
+    info,
+    acc,
+    entry_price: float,
+    stop_loss: float,
+    risk_percent: float,
+    balance: float | None = None,
+) -> dict:
+    """Hitung lot, risiko aktual, dan target R:R sesuai kontrak broker."""
+    if entry_price == stop_loss:
+        return {"error": "entry_price dan stop_loss tidak boleh sama."}
+    if risk_percent <= 0 or risk_percent > 100:
+        return {"error": "risk_percent harus di antara 0 dan 100."}
+
+    currency = acc.currency if acc else "USD"
+    is_cent = _is_cent_account(acc)
+    acc_balance = float(acc.balance) if acc else None
+    acc_equity = float(acc.equity) if acc else None
+
+    if balance is not None:
+        used_balance = float(balance)
+    elif acc is not None:
+        used_balance = min(acc_balance, acc_equity)
+    else:
+        used_balance = None
+
+    if used_balance is None or used_balance <= 0:
+        return {"error": "Saldo akun MT5 tidak terbaca atau 0. Masukkan parameter 'balance' secara manual."}
+
+    if info.trade_tick_value <= 0 or info.trade_tick_size <= 0:
+        return {"error": f"Nilai tick broker untuk '{resolved}' belum tersedia."}
+
+    sl_distance = abs(entry_price - stop_loss)
+    loss_per_lot = (sl_distance / info.trade_tick_size) * info.trade_tick_value
+    risk_budget = used_balance * (risk_percent / 100.0)
+    raw_lot = risk_budget / loss_per_lot
+
+    step = info.volume_step
+    step_str = f"{step:.8f}".rstrip("0")
+    vol_decimals = len(step_str.split(".")[1]) if "." in step_str else 0
+    lots = round(math.floor((raw_lot + 1e-9) / step) * step, vol_decimals)
+
+    warning = None
+    if lots < info.volume_min:
+        min_risk = round(info.volume_min * loss_per_lot, 2)
+        warning = (
+            f"Budget risiko ({round(risk_budget, 2)} {currency}) terlalu kecil untuk lot minimal "
+            f"{info.volume_min} (risiko minimal = {min_risk} {currency} / {round(min_risk / used_balance * 100, 2)}%)."
+        )
+        lots = 0.0
+    elif lots > info.volume_max:
+        lots = info.volume_max
+        warning = f"Lot dibatasi pada volume_max broker ({info.volume_max})."
+
+    direction = "BUY" if entry_price > stop_loss else "SELL"
+    sign = 1 if direction == "BUY" else -1
+    actual_risk = round(lots * loss_per_lot, 2)
+
+    out = {
+        "symbol": resolved,
+        "direction": direction,
+        "account_balance": round(used_balance, 2),
+        "account_equity": round(acc_equity, 2) if acc_equity is not None else None,
+        "currency": currency,
+        "is_cent_account": is_cent,
+        "risk_percent_target": risk_percent,
+        "risk_budget": round(risk_budget, 2),
+        "entry_price": entry_price,
+        "stop_loss": stop_loss,
+        "sl_distance_price": round(sl_distance, info.digits),
+        "recommended_lot": lots,
+        "actual_risk_amount": actual_risk,
+        "actual_risk_percent": round((actual_risk / used_balance) * 100, 2) if lots > 0 else 0.0,
+        "tp_references": {
+            "rr_1_5": round(entry_price + sign * sl_distance * 1.5, info.digits),
+            "rr_2_0": round(entry_price + sign * sl_distance * 2.0, info.digits),
+            "rr_3_0": round(entry_price + sign * sl_distance * 3.0, info.digits),
+        },
+        "broker_limits": {
+            "min_lot": info.volume_min,
+            "step": info.volume_step,
+            "max_lot": info.volume_max,
+        },
+        "warning": warning,
+    }
+    if is_cent:
+        out["actual_risk_usd_approx"] = round(actual_risk / 100.0, 2)
+    return out
+
+
+@mcp.tool()
+def search_symbols(keyword: str) -> dict:
+    """Cari nama simbol persis di broker MT5 (contoh keyword: 'XAU', 'BTC', 'EUR')."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    symbols = mt5.symbols_get(group=f"*{keyword}*") or []
+    return {
+        "keyword": keyword,
+        "matches": [{"name": s.name, "description": s.description} for s in symbols[:20]],
+    }
+
+
+@mcp.tool()
+def get_live_price(symbol: str) -> dict:
+    """Ambil harga Bid, Ask, dan Spread real-time dari MT5 dalam waktu WIB."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    tick, info, resolved, err = _get_valid_tick(symbol)
+    if err:
+        return {"error": err}
+    broker_offset, _ = _detect_broker_utc_offset()
+    return {
+        "symbol": resolved,
+        "requested_symbol": symbol,
+        "bid": tick.bid,
+        "ask": tick.ask,
+        "spread_points": info.spread,
+        "spread_price": round(tick.ask - tick.bid, info.digits),
+        "digits": info.digits,
+        "broker_utc_offset": broker_offset,
+        "time_wib": _to_local_str(tick.time, "%Y-%m-%d %H:%M:%S", broker_offset),
+    }
+
+
+@mcp.tool()
+def get_candles(symbol: str, timeframe: str = "M15", count: int = 30) -> dict:
+    """Ambil data OHLCV real-time (waktu WIB) + EMA20, EMA50, EMA200, RSI14, ATR14. Timeframe: M1, M5, M15, M30, H1, H4, D1."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    tf = TIMEFRAMES.get(timeframe.upper())
+    if tf is None:
+        return {"error": f"Timeframe tidak valid. Pilih dari: {', '.join(TIMEFRAMES.keys())}"}
+
+    resolved = _resolve_symbol(symbol)
+    if resolved is None:
+        return {"error": f"Simbol '{symbol}' tidak ditemukan. Cek dengan search_symbols."}
+    if err := _select_symbol(resolved):
+        return {"error": err}
+
+    count = max(5, min(count, 100))
+    fetch_count = max(count, 300)
+    rates = mt5.copy_rates_from_pos(resolved, tf, 0, fetch_count)
+    if rates is None or len(rates) == 0:
+        return {"error": f"Data candle {resolved} ({timeframe}) kosong. Buka chart-nya sekali di MT5 agar history terunduh."}
+
+    broker_offset, _ = _detect_broker_utc_offset()
+    highs = [float(r["high"]) for r in rates]
+    lows = [float(r["low"]) for r in rates]
+    closes = [float(r["close"]) for r in rates]
+    recent = rates[-count:]
+    candles = [
+        {
+            "time_wib": _to_local_str(r["time"], "%Y-%m-%d %H:%M", broker_offset),
+            "o": float(r["open"]),
+            "h": float(r["high"]),
+            "l": float(r["low"]),
+            "c": float(r["close"]),
+            "vol": int(r["tick_volume"]),
+        }
+        for r in recent
+    ]
+
+    out = {
+        "symbol": resolved,
+        "timeframe": timeframe.upper(),
+        "timezone": f"{LOCAL_TZ_LABEL} (UTC+{LOCAL_UTC_OFFSET})",
+        "broker_utc_offset": broker_offset,
+        "bars_analyzed": len(rates),
+        "indicators": {
+            "ema20": _calc_ema(closes, 20),
+            "ema50": _calc_ema(closes, 50),
+            "ema200": _calc_ema(closes, 200),
+            "rsi14": _calc_rsi(closes, 14),
+            "atr14": _calc_atr(highs, lows, closes, 14),
+            "period_high": max(c["h"] for c in candles),
+            "period_low": min(c["l"] for c in candles),
+        },
+        "candles": candles,
+    }
+    if resolved != symbol:
+        out["resolved_symbol"] = resolved
+        out["requested_symbol"] = symbol
+    return out
+
+
+@mcp.tool()
+def get_session_levels(symbol: str, server_utc_offset: int | None = None) -> dict:
+    """Ambil PDH/PDL, Today Open/High/Low, dan High/Low sesi Asia (07-15 WIB), London (14-23 WIB), NY (19-04 WIB)."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    resolved = _resolve_symbol(symbol)
+    if resolved is None:
+        return {"error": f"Simbol '{symbol}' tidak ditemukan. Cek dengan search_symbols."}
+    if err := _select_symbol(resolved):
+        return {"error": err}
+
+    if server_utc_offset is None:
+        effective_offset, offset_method = _detect_broker_utc_offset()
+    else:
+        effective_offset = server_utc_offset
+        offset_method = "manual_override"
+
+    d1_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_D1, 0, 3)
+    m15_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_M15, 0, 120)
+    if d1_rates is None or len(d1_rates) < 2 or m15_rates is None or len(m15_rates) == 0:
+        return {"error": f"Data history D1/M15 untuk '{resolved}' belum cukup. Buka chart-nya sekali di MT5."}
+
+    today_d1 = d1_rates[-1]
+    prev_d1 = d1_rates[-2]
+    last_utc_dt = _to_utc(m15_rates[-1]["time"], effective_offset)
+    target_date = last_utc_dt.date()
+
+    sessions_spec = {
+        "asia_07_15_wib": (0, 8),
+        "london_14_23_wib": (7, 16),
+        "new_york_19_04_wib": (12, 21),
+    }
+    sessions_out = {}
+    for name, (start_h, end_h) in sessions_spec.items():
+        bars = [
+            r for r in m15_rates
+            if (dt_u := _to_utc(r["time"], effective_offset)).date() == target_date
+            and start_h <= dt_u.hour < end_h
+        ]
+        if bars:
+            sessions_out[name] = {
+                "high": max(float(b["high"]) for b in bars),
+                "low": min(float(b["low"]) for b in bars),
+                "range_wib": f"{_to_local_str(bars[0]['time'], '%H:%M', effective_offset)} - {_to_local_str(bars[-1]['time'], '%H:%M', effective_offset)}",
+                "bars": len(bars),
+            }
+        else:
+            sessions_out[name] = None
+
+    return {
+        "symbol": resolved,
+        "trading_date": str(target_date),
+        "display_timezone": f"{LOCAL_TZ_LABEL} (UTC+{LOCAL_UTC_OFFSET})",
+        "broker_utc_offset": effective_offset,
+        "offset_detection_method": offset_method,
+        "previous_day": {
+            "pdh": float(prev_d1["high"]),
+            "pdl": float(prev_d1["low"]),
+            "pdc": float(prev_d1["close"]),
+        },
+        "current_day": {
+            "open": float(today_d1["open"]),
+            "high": float(today_d1["high"]),
+            "low": float(today_d1["low"]),
+            "close": float(today_d1["close"]),
+        },
+        "sessions": sessions_out,
+    }
+
+
+@mcp.tool()
+def calculate_position_size(
+    symbol: str,
+    entry_price: float,
+    stop_loss: float,
+    risk_percent: float = DEFAULT_RISK_PERCENT,
+    balance: float | None = None,
+) -> dict:
+    """Hitung ukuran lot aman (read-only) sesuai spek kontrak broker, % risiko (default 5%), dan jarak SL + target R:R."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    if entry_price == stop_loss:
+        return {"error": "entry_price dan stop_loss tidak boleh sama."}
+    if risk_percent <= 0 or risk_percent > 100:
+        return {"error": "risk_percent harus di antara 0 dan 100."}
+
+    _, info, resolved, err = _get_valid_tick(symbol)
+    if err:
+        return {"error": err}
+
+    acc = mt5.account_info()
+    return _compute_position_sizing(resolved, info, acc, entry_price, stop_loss, risk_percent, balance)
+
+
+@mcp.tool()
+def get_account_status() -> dict:
+    """Cek saldo, equity, tipe akun (Demo/Real/Cent), posisi aktif, dan status jam market + WIB otomatis (read-only)."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    acc = mt5.account_info()
+    if acc is None:
+        return {"error": "Info akun MT5 tidak tersedia."}
+
+    broker_offset, offset_method = _detect_broker_utc_offset()
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc.astimezone(WIB_TZ)
+    is_cent = _is_cent_account(acc)
+
+    positions_raw = mt5.positions_get() or []
+    open_positions = [
+        {
+            "ticket": p.ticket,
+            "symbol": p.symbol,
+            "type": "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL",
+            "volume": p.volume,
+            "price_open": p.price_open,
+            "sl": p.sl,
+            "tp": p.tp,
+            "profit": round(p.profit, 2),
+            "time_wib": _to_local_str(p.time, "%Y-%m-%d %H:%M", broker_offset),
+        }
+        for p in positions_raw
+    ]
+
+    out = {
+        "server": acc.server,
+        "company": acc.company,
+        "trade_mode": _trade_mode_label(acc.trade_mode),
+        "currency": acc.currency,
+        "is_cent_account": is_cent,
+        "balance": round(float(acc.balance), 2),
+        "equity": round(float(acc.equity), 2),
+        "margin_free": round(float(acc.margin_free), 2),
+        "floating_profit": round(float(acc.profit), 2),
+        "open_positions_count": len(open_positions),
+        "open_positions": open_positions,
+        "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        "forex_market_open": _is_forex_market_open(now_utc),
+        "broker_utc_offset": broker_offset,
+        "offset_detection_method": offset_method,
+    }
+    if is_cent:
+        out["balance_usd_approx"] = round(float(acc.balance) / 100.0, 2)
+        out["equity_usd_approx"] = round(float(acc.equity) / 100.0, 2)
+    return out
+
+
+@mcp.tool()
+def get_economic_news(
+    days_ahead: int = 2,
+    currencies: list[str] | None = None,
+    min_impact: str = "Medium",
+) -> dict:
+    """Ambil jadwal berita ekonomi High/Medium impact dalam waktu WIB lengkap dengan fase, tipe event, dan zona shock/opportunity."""
+    raw_events, fetch_warn = _fetch_raw_news()
+    if raw_events is None:
+        return {"error": fetch_warn or "Kalender ekonomi tidak tersedia."}
+
+    allowed_currencies = {c.upper() for c in (currencies or DEFAULT_NEWS_CURRENCIES)}
+    impact_level = min_impact.strip().capitalize()
+    if impact_level == "High":
+        allowed_impacts = {"High"}
+    elif impact_level == "Low":
+        allowed_impacts = {"High", "Medium", "Low"}
+    else:
+        allowed_impacts = {"High", "Medium"}
+
+    now_wib = datetime.now(WIB_TZ)
+    window_start = now_wib - timedelta(hours=2)
+    window_end = now_wib + timedelta(days=max(0, days_ahead))
+
+    all_wib_dates: list[datetime] = []
+    filtered_events: list[dict] = []
+    danger_currencies: set[str] = set()
+    post_news_opportunity_currencies: set[str] = set()
+    high_today: list[dict] = []
+
+    for ev in raw_events:
+        classified = _classify_news_event(ev, now_wib)
+        if classified is None:
+            continue
+        dt_wib = classified["dt_wib"]
+        all_wib_dates.append(dt_wib)
+
+        ccy_upper = classified["currency"].upper()
+        impact = classified["impact"]
+        if ccy_upper not in allowed_currencies or impact not in allowed_impacts:
+            continue
+
+        mins_from_now = classified["minutes_from_now"]
+        if classified["danger_zone"]:
+            danger_currencies.add(ccy_upper)
+        if impact in ("High", "Medium") and -60 <= mins_from_now < -5:
+            post_news_opportunity_currencies.add(ccy_upper)
+
+        item = _public_news_item(classified)
+        if impact == "High" and dt_wib.date() == now_wib.date():
+            high_today.append(item)
+        if window_start <= dt_wib <= window_end:
+            filtered_events.append(item)
+
+    filtered_events.sort(key=lambda x: x["time_wib"])
+    high_today.sort(key=lambda x: x["time_wib"])
+
+    feed_range = None
+    if all_wib_dates:
+        feed_range = f"{min(all_wib_dates).strftime('%Y-%m-%d %H:%M WIB')} - {max(all_wib_dates).strftime('%Y-%m-%d %H:%M WIB')}"
+
+    out = {
+        "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        "min_impact": impact_level,
+        "days_ahead": days_ahead,
+        "feed_range_wib": feed_range,
+        "danger_currencies_now": sorted(danger_currencies),
+        "post_news_opportunity_currencies": sorted(post_news_opportunity_currencies),
+        "upcoming_high_impact_today": high_today,
+        "events_count": len(filtered_events),
+        "events": filtered_events,
+    }
+    if fetch_warn:
+        out["warning"] = fetch_warn
+    return out
+
+
+@mcp.tool()
+def scan_calm_pairs(
+    pairs: list[str] | None = None,
+    risk_percent: float = DEFAULT_RISK_PERCENT,
+    mode: str = "opportunity",
+) -> dict:
+    """Pindai pair forex intraday (mode='opportunity' untuk mencari peluang post-news + tren, atau 'calm' untuk pair paling tenang)."""
+    if err := _ensure_mt5():
+        return {"error": err}
+
+    mode_norm = (mode or "opportunity").strip().lower()
+    if mode_norm not in ("opportunity", "calm"):
+        return {"error": "Parameter 'mode' harus 'opportunity' atau 'calm'."}
+
+    target_pairs = pairs or DEFAULT_CALM_PAIRS
+    broker_offset, offset_method = _detect_broker_utc_offset()
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc.astimezone(WIB_TZ)
+    market_open = _is_forex_market_open(now_utc)
+
+    raw_news, _ = _fetch_raw_news()
+    active_news_by_ccy: dict[str, list[dict]] = {}
+    if raw_news:
+        for ev in raw_news:
+            classified = _classify_news_event(ev, now_wib)
+            if classified is None or classified["impact"] not in ("High", "Medium"):
+                continue
+            mins = classified["minutes_from_now"]
+            if -60 <= mins <= 90:
+                ccy = classified["currency"].upper()
+                if ccy:
+                    active_news_by_ccy.setdefault(ccy, []).append(_public_news_item(classified))
+
+    scanned: list[dict] = []
+    for base_pair in target_pairs:
+        tick, info, resolved, err = _get_valid_tick(base_pair)
+        if err:
+            scanned.append({"pair": base_pair, "error": err})
+            continue
+
+        h1_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_H1, 0, 300)
+        m15_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_M15, 0, 300)
+        if h1_rates is None or len(h1_rates) < 55 or m15_rates is None or len(m15_rates) < 55:
+            scanned.append({"pair": resolved, "error": "Data candle H1/M15 belum cukup. Buka chart di MT5 sekali."})
+            continue
+
+        h1_closes = [float(r["close"]) for r in h1_rates]
+        m15_highs = [float(r["high"]) for r in m15_rates]
+        m15_lows = [float(r["low"]) for r in m15_rates]
+        m15_closes = [float(r["close"]) for r in m15_rates]
+
+        h1_ema20 = _calc_ema(h1_closes, 20)
+        h1_ema50 = _calc_ema(h1_closes, 50)
+        h1_rsi14 = _calc_rsi(h1_closes, 14)
+
+        m15_ema20 = _calc_ema(m15_closes, 20)
+        m15_ema50 = _calc_ema(m15_closes, 50)
+        m15_rsi14 = _calc_rsi(m15_closes, 14)
+        m15_atr14 = _calc_atr(m15_highs, m15_lows, m15_closes, 14)
+
+        h1_trend = _classify_trend(tick.bid, h1_ema20, h1_ema50)
+        m15_trend = _classify_trend(tick.bid, m15_ema20, m15_ema50)
+        if h1_trend == "BULLISH" and m15_trend == "BULLISH":
+            alignment = "ALIGNED_BULL"
+        elif h1_trend == "BEARISH" and m15_trend == "BEARISH":
+            alignment = "ALIGNED_BEAR"
+        else:
+            alignment = "MIXED"
+
+        spread_price = round(tick.ask - tick.bid, info.digits)
+        pip_size = info.point * (10 if info.digits in (3, 5) else 1)
+        spread_pips = round(spread_price / pip_size, 1) if pip_size > 0 else 0.0
+        spread_to_atr_pct = round((spread_price / m15_atr14) * 100, 1) if m15_atr14 and m15_atr14 > 0 else 999.0
+
+        ccy1, ccy2 = _extract_symbol_currencies(base_pair)
+        news_warnings = (
+            active_news_by_ccy.get(ccy1, [])
+            + active_news_by_ccy.get(ccy2, [])
+            + active_news_by_ccy.get("ALL", [])
+        )
+
+        has_release_shock = any(
+            ev["impact"] == "High" and -5 <= ev["minutes_from_now"] <= 5
+            for ev in news_warnings
+        )
+        has_post_news = any(-60 <= ev["minutes_from_now"] < -5 for ev in news_warnings)
+        has_pre_news = any(5 < ev["minutes_from_now"] <= 90 for ev in news_warnings)
+
+        if has_release_shock:
+            news_status = "RELEASE_SHOCK"
+        elif has_post_news:
+            if alignment.startswith("ALIGNED_") and spread_to_atr_pct <= 25.0:
+                news_status = "POST_NEWS_OPPORTUNITY"
+            else:
+                news_status = "NEWS_UNCERTAIN"
+        elif has_pre_news:
+            news_status = "PRE_NEWS_WATCH"
+        elif news_warnings:
+            news_status = "NEWS_UNCERTAIN"
+        else:
+            news_status = "CLEAR"
+
+        scanned.append(
+            {
+                "pair": resolved,
+                "requested_pair": base_pair,
+                "bid": tick.bid,
+                "ask": tick.ask,
+                "spread_points": info.spread,
+                "spread_pips": spread_pips,
+                "spread_price": spread_price,
+                "spread_to_atr_pct": spread_to_atr_pct,
+                "h1_trend": h1_trend,
+                "h1_rsi14": h1_rsi14,
+                "m15_trend": m15_trend,
+                "m15_rsi14": m15_rsi14,
+                "m15_atr14": m15_atr14,
+                "alignment": alignment,
+                "news_status": news_status,
+                "last_candle_time_wib": _to_local_str(m15_rates[-1]["time"], "%Y-%m-%d %H:%M", broker_offset),
+                "news_warnings": news_warnings,
+            }
+        )
+
+    def _sort_key(item: dict):
+        if "error" in item:
+            return (5, 999.0)
+        is_aligned = item["alignment"].startswith("ALIGNED_")
+        ns = item["news_status"]
+        if mode_norm == "calm":
+            if is_aligned and ns == "CLEAR":
+                rank = 0
+            elif is_aligned:
+                rank = 1
+            else:
+                rank = 2
+            return (rank, item["spread_to_atr_pct"])
+
+        if not is_aligned:
+            rank = 4
+        elif ns == "POST_NEWS_OPPORTUNITY":
+            rank = 0
+        elif ns == "CLEAR":
+            rank = 1
+        elif ns == "PRE_NEWS_WATCH":
+            rank = 2
+        else:
+            rank = 3
+        return (rank, item["spread_to_atr_pct"])
+
+    scanned.sort(key=_sort_key)
+
+    return {
+        "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        "mode": mode_norm,
+        "forex_market_open": market_open,
+        "broker_utc_offset": broker_offset,
+        "offset_detection_method": offset_method,
+        "risk_percent_reference": risk_percent,
+        "scanned_pairs": scanned,
+    }
+
+
+def _evaluate_post_news_reaction(
+    primary_event: dict,
+    m5_rates,
+    broker_offset: int,
+    tick,
+    info,
+    acc,
+    h1_trend: str,
+    m15_atr14: float | None,
+    m5_atr14: float | None,
+    spread_to_atr_pct: float,
+    risk_percent: float,
+    resolved: str,
+) -> dict:
+    """Evaluasi reaksi candle post-news terhadap pre-news box dan hitung confidence + trade plan."""
+    event_utc = primary_event["dt_utc"]
+    pre_start_utc = event_utc - timedelta(hours=2)
+
+    pre_bars = [
+        r for r in m5_rates
+        if pre_start_utc <= _to_utc(r["time"], broker_offset) < event_utc
+    ]
+    post_bars = [
+        r for r in m5_rates
+        if _to_utc(r["time"], broker_offset) >= event_utc
+    ]
+    if not post_bars:
+        post_bars = list(m5_rates[-3:])
+    if not pre_bars:
+        first_post_time = post_bars[0]["time"]
+        before_post = [r for r in m5_rates if r["time"] < first_post_time]
+        pre_bars = before_post[-24:] if before_post else list(m5_rates[:max(1, len(m5_rates) - len(post_bars))])
+    if not pre_bars:
+        pre_bars = list(m5_rates[:1])
+
+    box_high = max(float(r["high"]) for r in pre_bars)
+    box_low = min(float(r["low"]) for r in pre_bars)
+    pre_close = float(pre_bars[-1]["close"])
+
+    post_high = max(float(r["high"]) for r in post_bars)
+    post_low = min(float(r["low"]) for r in post_bars)
+    swept_both_sides = (post_high > box_high) and (post_low < box_low)
+
+    dom_bar = max(post_bars, key=lambda r: float(r["high"]) - float(r["low"]))
+    dom_range = float(dom_bar["high"]) - float(dom_bar["low"])
+    dom_body = abs(float(dom_bar["close"]) - float(dom_bar["open"]))
+    high_wick_rejection = (
+        dom_range > 0
+        and m5_atr14 is not None
+        and m5_atr14 > 0
+        and dom_range > 1.2 * m5_atr14
+        and (dom_body / dom_range) < 0.35
+    )
+    whipsaw_detected = swept_both_sides or high_wick_rejection
+
+    net_move = tick.bid - pre_close
+    reaction_direction = "BUY" if net_move >= 0 else "SELL"
+    breakout_clean = (tick.bid > box_high) if reaction_direction == "BUY" else (tick.bid < box_low)
+    impulse_atr_ratio = round(abs(net_move) / m15_atr14, 2) if (m15_atr14 and m15_atr14 > 0) else 0.0
+    aligned_with_h1 = (
+        (reaction_direction == "BUY" and h1_trend == "BULLISH")
+        or (reaction_direction == "SELL" and h1_trend == "BEARISH")
+    )
+    spread_ok = spread_to_atr_pct <= 25.0
+
+    score = 0
+    if breakout_clean:
+        score += 30
+    if aligned_with_h1:
+        score += 25
+    if not whipsaw_detected:
+        score += 15
+    if spread_ok:
+        score += 15
+    if primary_event["event_type"] == "NUMERIC":
+        score += 10
+    if impulse_atr_ratio >= 0.8:
+        score += 5
+    if whipsaw_detected:
+        score -= 25
+    if not spread_ok:
+        score -= 20
+    if primary_event["event_type"] == "SPEECH" and primary_event["impact"] == "High":
+        score -= 15
+    score = max(0, min(100, score))
+
+    if not spread_ok or whipsaw_detected or score < 50:
+        verdict = "AVOID_UNCERTAIN"
+    elif score >= 75 and breakout_clean:
+        verdict = "OPPORTUNITY_HIGH"
+    else:
+        verdict = "OPPORTUNITY_MODERATE"
+
+    trade_plan = None
+    if verdict in ("OPPORTUNITY_HIGH", "OPPORTUNITY_MODERATE"):
+        atr_ref = m15_atr14 if (m15_atr14 and m15_atr14 > 0) else max(box_high - box_low, info.point * 100)
+        if reaction_direction == "BUY":
+            if not breakout_clean:
+                entry_price = round(box_high, info.digits)
+                entry_mode = "WAIT_BREAKOUT_CONFIRMATION"
+            elif abs(tick.ask - box_high) <= 0.5 * atr_ref:
+                entry_price = round(tick.ask, info.digits)
+                entry_mode = "MARKET_OR_IMMEDIATE_RETEST"
+            else:
+                entry_price = round(box_high, info.digits)
+                entry_mode = "WAIT_RETEST_BREAKOUT_LEVEL"
+            stop_loss = round(entry_price - 1.3 * atr_ref, info.digits)
+            sl_vs_box_note = f"Jarak SL ke box_low ({round(box_low, info.digits)}): {round(stop_loss - box_low, info.digits)}"
+        else:
+            if not breakout_clean:
+                entry_price = round(box_low, info.digits)
+                entry_mode = "WAIT_BREAKOUT_CONFIRMATION"
+            elif abs(box_low - tick.bid) <= 0.5 * atr_ref:
+                entry_price = round(tick.bid, info.digits)
+                entry_mode = "MARKET_OR_IMMEDIATE_RETEST"
+            else:
+                entry_price = round(box_low, info.digits)
+                entry_mode = "WAIT_RETEST_BREAKOUT_LEVEL"
+            stop_loss = round(entry_price + 1.3 * atr_ref, info.digits)
+            sl_vs_box_note = f"Jarak SL ke box_high ({round(box_high, info.digits)}): {round(box_high - stop_loss, info.digits)}"
+
+        used_risk = risk_percent if verdict == "OPPORTUNITY_HIGH" else round(risk_percent * 0.5, 2)
+        sizing = _compute_position_sizing(resolved, info, acc, entry_price, stop_loss, used_risk)
+        trade_plan = {
+            "direction": reaction_direction,
+            "entry_mode": entry_mode,
+            "entry_price": entry_price,
+            "stop_loss": stop_loss,
+            "used_risk_percent": used_risk,
+            "sl_vs_box_note": sl_vs_box_note,
+            "position_sizing": sizing,
+        }
+
+    return {
+        "verdict": verdict,
+        "confidence_score": score,
+        "pre_news_box": {
+            "high": round(box_high, info.digits),
+            "low": round(box_low, info.digits),
+            "range": round(box_high - box_low, info.digits),
+            "pre_close": round(pre_close, info.digits),
+            "bars": len(pre_bars),
+        },
+        "reaction_metrics": {
+            "reaction_direction": reaction_direction,
+            "net_move": round(net_move, info.digits),
+            "impulse_atr_ratio": impulse_atr_ratio,
+            "breakout_clean": breakout_clean,
+            "swept_both_sides": swept_both_sides,
+            "high_wick_rejection": high_wick_rejection,
+            "whipsaw_detected": whipsaw_detected,
+            "aligned_with_h1": aligned_with_h1,
+            "spread_ok": spread_ok,
+            "post_bars_count": len(post_bars),
+        },
+        "trade_plan": trade_plan,
+    }
+
+
+@mcp.tool()
+def analyze_news_opportunity(
+    symbol: str,
+    risk_percent: float = DEFAULT_RISK_PERCENT,
+    window_before_min: int = 90,
+    window_after_min: int = 60,
+) -> dict:
+    """Analisa peluang vs risiko news untuk 1 simbol (PRE_NEWS, RELEASE_SHOCK, POST_NEWS_WINDOW) lengkap dengan confidence score & sizing (default risk 5%)."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    if risk_percent <= 0 or risk_percent > 100:
+        return {"error": "risk_percent harus di antara 0 dan 100."}
+
+    tick, info, resolved, err = _get_valid_tick(symbol)
+    if err:
+        return {"error": err}
+
+    h1_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_H1, 0, 300)
+    m15_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_M15, 0, 300)
+    m5_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_M5, 0, 100)
+    d1_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_D1, 0, 3)
+
+    if (
+        h1_rates is None or len(h1_rates) < 55
+        or m15_rates is None or len(m15_rates) < 55
+        or m5_rates is None or len(m5_rates) < 24
+        or d1_rates is None or len(d1_rates) < 2
+    ):
+        return {"error": f"Data history H1/M15/M5/D1 untuk '{resolved}' belum cukup. Buka chart-nya sekali di MT5."}
+
+    broker_offset, offset_method = _detect_broker_utc_offset()
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc.astimezone(WIB_TZ)
+    market_open = _is_forex_market_open(now_utc)
+    base_ccy, quote_ccy = _extract_symbol_currencies(resolved)
+
+    h1_closes = [float(r["close"]) for r in h1_rates]
+    m15_highs = [float(r["high"]) for r in m15_rates]
+    m15_lows = [float(r["low"]) for r in m15_rates]
+    m15_closes = [float(r["close"]) for r in m15_rates]
+    m5_highs = [float(r["high"]) for r in m5_rates]
+    m5_lows = [float(r["low"]) for r in m5_rates]
+    m5_closes = [float(r["close"]) for r in m5_rates]
+
+    h1_ema20 = _calc_ema(h1_closes, 20)
+    h1_ema50 = _calc_ema(h1_closes, 50)
+    h1_ema200 = _calc_ema(h1_closes, 200)
+    h1_rsi14 = _calc_rsi(h1_closes, 14)
+    h1_trend = _classify_trend(tick.bid, h1_ema20, h1_ema50)
+
+    m15_ema20 = _calc_ema(m15_closes, 20)
+    m15_ema50 = _calc_ema(m15_closes, 50)
+    m15_rsi14 = _calc_rsi(m15_closes, 14)
+    m15_atr14 = _calc_atr(m15_highs, m15_lows, m15_closes, 14)
+    m15_trend = _classify_trend(tick.bid, m15_ema20, m15_ema50)
+
+    m5_atr14 = _calc_atr(m5_highs, m5_lows, m5_closes, 14)
+
+    prev_d1 = d1_rates[-2]
+    pdh = float(prev_d1["high"])
+    pdl = float(prev_d1["low"])
+
+    spread_price = round(tick.ask - tick.bid, info.digits)
+    pip_size = info.point * (10 if info.digits in (3, 5) else 1)
+    spread_pips = round(spread_price / pip_size, 1) if pip_size > 0 else 0.0
+    spread_to_atr_pct = round((spread_price / m15_atr14) * 100, 1) if m15_atr14 and m15_atr14 > 0 else 999.0
+
+    technical_snapshot = {
+        "bid": tick.bid,
+        "ask": tick.ask,
+        "spread_pips": spread_pips,
+        "spread_to_atr_pct": spread_to_atr_pct,
+        "h1_trend": h1_trend,
+        "h1_ema20": h1_ema20,
+        "h1_ema50": h1_ema50,
+        "h1_ema200": h1_ema200,
+        "h1_rsi14": h1_rsi14,
+        "m15_trend": m15_trend,
+        "m15_ema20": m15_ema20,
+        "m15_ema50": m15_ema50,
+        "m15_rsi14": m15_rsi14,
+        "m15_atr14": m15_atr14,
+        "m5_atr14": m5_atr14,
+        "pdh": pdh,
+        "pdl": pdl,
+    }
+
+    raw_news, fetch_warn = _fetch_raw_news()
+    relevant_currencies = {base_ccy.upper(), quote_ccy.upper(), "ALL"}
+    active_events: list[dict] = []
+    upcoming_24h: list[dict] = []
+
+    if raw_news:
+        for ev in raw_news:
+            classified = _classify_news_event(ev, now_wib)
+            if classified is None or classified["impact"] not in ("High", "Medium"):
+                continue
+            if classified["currency"].upper() not in relevant_currencies:
+                continue
+            mins = classified["minutes_from_now"]
+            if -window_after_min <= mins <= window_before_min:
+                active_events.append(classified)
+            if 0 < mins <= 1440:
+                upcoming_24h.append(_public_news_item(classified))
+
+    active_events.sort(key=lambda e: (0 if e["impact"] == "High" else 1, abs(e["minutes_from_now"])))
+    upcoming_24h.sort(key=lambda e: e["minutes_from_now"])
+
+    base_response = {
+        "symbol": resolved,
+        "currencies": [base_ccy, quote_ccy],
+        "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        "forex_market_open": market_open,
+        "broker_utc_offset": broker_offset,
+        "offset_detection_method": offset_method,
+        "risk_percent_default": risk_percent,
+        "technical_snapshot": technical_snapshot,
+        "active_events": [_public_news_item(e) for e in active_events],
+        "upcoming_24h": upcoming_24h,
+    }
+    if fetch_warn:
+        base_response["news_warning"] = fetch_warn
+
+    if not market_open:
+        base_response.update(
+            {
+                "verdict": "MARKET_CLOSED",
+                "confidence_score": 0,
+                "reason": "Pasar forex global sedang tutup. Analisa news ditunda sampai pasar buka kembali.",
+            }
+        )
+        return base_response
+
+    if not active_events:
+        base_response.update(
+            {
+                "verdict": "NO_ACTIVE_NEWS",
+                "confidence_score": 0,
+                "reason": f"Tidak ada berita High/Medium untuk {base_ccy}/{quote_ccy} dalam rentang -{window_after_min} s/d +{window_before_min} menit.",
+            }
+        )
+        return base_response
+
+    primary_event = active_events[0]
+    base_response["primary_event"] = _public_news_item(primary_event)
+    expected_pair_bias = _map_currency_bias_to_pair(
+        primary_event["currency"],
+        primary_event["expected_currency_bias"],
+        base_ccy,
+        quote_ccy,
+    )
+    base_response["expected_pair_bias"] = expected_pair_bias
+
+    mins_to_event = primary_event["minutes_from_now"]
+    recent_24_m5 = m5_rates[-24:]
+    recent_box_high = round(max(float(r["high"]) for r in recent_24_m5), info.digits)
+    recent_box_low = round(min(float(r["low"]) for r in recent_24_m5), info.digits)
+
+    if -5 <= mins_to_event <= 5:
+        base_response.update(
+            {
+                "verdict": "WAIT_SHOCK",
+                "confidence_score": 0,
+                "pre_news_box": {
+                    "high": recent_box_high,
+                    "low": recent_box_low,
+                    "range": round(recent_box_high - recent_box_low, info.digits),
+                    "bars": len(recent_24_m5),
+                },
+                "reason": "Sedang berada di jendela rilis (-5 s/d +5 menit). Tunggu 1 candle M5 selesai untuk menghindari whipsaw dan pelebaran spread.",
+            }
+        )
+        return base_response
+
+    if mins_to_event > 5:
+        score = 0
+        if primary_event["event_type"] == "NUMERIC":
+            score += 25
+        if expected_pair_bias != "NEUTRAL":
+            score += 20
+        if (expected_pair_bias == "BULLISH" and h1_trend == "BULLISH") or (
+            expected_pair_bias == "BEARISH" and h1_trend == "BEARISH"
+        ):
+            score += 25
+        if (expected_pair_bias == "BULLISH" and m15_trend == "BULLISH") or (
+            expected_pair_bias == "BEARISH" and m15_trend == "BEARISH"
+        ):
+            score += 15
+        if spread_to_atr_pct <= 25.0:
+            score += 15
+        if primary_event["event_type"] == "SPEECH":
+            score = min(score, 55)
+
+        if primary_event["event_type"] == "SPEECH" and primary_event["impact"] == "High":
+            verdict = "AVOID_UNCERTAIN"
+            reason = "Event berupa pidato/press conference berdampak tinggi tanpa angka pasti. Rawan whipsaw dua arah; tunggu hingga reaksi pasar selesai."
+        else:
+            verdict = "WATCHLIST_PRE_NEWS"
+            reason = "Menjelang rilis berita. Siapkan level Pre-News Box dan tunggu konfirmasi breakout M5 setelah shock awal reda."
+
+        preferred_dir = (
+            "BUY"
+            if (expected_pair_bias == "BULLISH" or (expected_pair_bias == "NEUTRAL" and h1_trend == "BULLISH"))
+            else ("SELL" if (expected_pair_bias == "BEARISH" or (expected_pair_bias == "NEUTRAL" and h1_trend == "BEARISH")) else "WAIT_DIRECTION")
+        )
+        base_response.update(
+            {
+                "verdict": verdict,
+                "confidence_score": score,
+                "pre_news_box": {
+                    "high": recent_box_high,
+                    "low": recent_box_low,
+                    "range": round(recent_box_high - recent_box_low, info.digits),
+                    "bars": len(recent_24_m5),
+                },
+                "watchlist_triggers": {
+                    "preferred_direction": preferred_dir,
+                    "buy_if_m5_close_above": recent_box_high,
+                    "sell_if_m5_close_below": recent_box_low,
+                },
+                "reason": reason,
+            }
+        )
+        return base_response
+
+    acc = mt5.account_info()
+    post_eval = _evaluate_post_news_reaction(
+        primary_event=primary_event,
+        m5_rates=m5_rates,
+        broker_offset=broker_offset,
+        tick=tick,
+        info=info,
+        acc=acc,
+        h1_trend=h1_trend,
+        m15_atr14=m15_atr14,
+        m5_atr14=m5_atr14,
+        spread_to_atr_pct=spread_to_atr_pct,
+        risk_percent=risk_percent,
+        resolved=resolved,
+    )
+    base_response.update(post_eval)
+    if post_eval["verdict"] == "OPPORTUNITY_HIGH":
+        base_response["reason"] = "Reaksi post-news breakout bersih, searah tren H1, tanpa whipsaw, dan spread normal. Layak ambil peluang."
+    elif post_eval["verdict"] == "OPPORTUNITY_MODERATE":
+        base_response["reason"] = "Peluang post-news cukup baik namun konfirmasi belum penuh; gunakan retest level breakout dan risiko setengah."
+    else:
+        base_response["reason"] = "Reaksi news tidak meyakinkan (terdeteksi whipsaw, spread lebar, atau skor keyakinan < 50). Sebaiknya menjauh."
+    return base_response
+
+
+if __name__ == "__main__":
+    mcp.run()
