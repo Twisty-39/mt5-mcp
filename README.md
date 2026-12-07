@@ -73,6 +73,8 @@
 
 3. **MT5 Market Watch Tip:** Avoid clicking *Show All* in MT5 Market Watch (loading thousands of stocks/ETFs can hit MT5's symbol limit and cause `symbol_select` failures). Keep **6–15 core symbols** active (e.g., `EURUSD`, `AUDUSD`, `USDCAD`, `USDJPY`, `GBPUSD`, `XAUUSD`).
 
+4. **Ready-to-Use Prompts:** See [`PROMPTS.md`](PROMPTS.md) for copy-paste prompt templates covering daily analysis, news opportunities, dry-run/live execution, position health monitoring, and performance review.
+
 ## Disclaimer
 
 This project is provided for educational and technical assistance purposes only. It does not constitute financial advice, and trading leveraged markets involves substantial risk of loss. Always test thoroughly on a **DEMO** account first.
