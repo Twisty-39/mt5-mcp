@@ -1,7 +1,7 @@
 [project]
 name = "mt5-mcp"
 version = "0.1.0"
-description = "Read-only MetaTrader 5 MCP server for intraday analysis, session levels, news opportunity gating, and position sizing."
+description = "MetaTrader 5 MCP server for intraday analysis, session levels, news opportunity gating, position sizing, and guarded semi-auto order execution."
 readme = "README.md"
 authors = [
     { name = "Twisty-39", email = "zaee.nzxt@gmail.com" }

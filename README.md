@@ -1,8 +1,8 @@
-# mt5-mcp (MT5 Read-Only MCP Server)
+# mt5-mcp (MT5 Analysis & Guarded Semi-Auto MCP Server)
 
-Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server built with **FastMCP** and the official **MetaTrader 5 Python SDK**. Designed for intraday forex/commodity analysis in **WIB (UTC+7)** with automatic broker UTC offset detection, session level mapping, news opportunity gating, and broker-accurate position sizing.
+[Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server built with **FastMCP** and the official **MetaTrader 5 Python SDK**. Designed for intraday forex/commodity analysis in **WIB (UTC+7)** with automatic broker UTC offset detection, session level mapping, news opportunity gating, broker-accurate position sizing, and **hard-guarded Model A (semi-auto) order execution**.
 
-> **100% Read-Only:** This server never opens, modifies, or closes orders in MetaTrader 5. All trade execution remains manual inside your MT5 terminal.
+> **Safety First (Demo-Locked by Default):** Order execution tools (`place_order`, `modify_position`, `close_position`, `cancel_pending_order`) are strictly **locked to DEMO accounts by default** (`MT5_ALLOW_REAL_TRADING=false`), require a mandatory Stop Loss, enforce a hard risk cap (`5.0%`), limit max open positions (`2`), block duplicate same-direction positions on the same symbol, and support `dry_run=True`.
 
 ## Features
 
@@ -11,9 +11,11 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) serve
 - **Session & Daily Key Levels:** Maps `PDH`, `PDL`, `PDC`, Today Open/High/Low, and Asia (`07–15 WIB`), London (`14–23 WIB`), and New York (`19–04 WIB`) session ranges.
 - **News Opportunity Gate (Not Blind Avoidance):** Classifies ForexFactory economic calendar events (`NUMERIC`, `SPEECH`, `QUALITATIVE`), derives expected currency/pair bias (`forecast` vs `previous`, including inverse indicators like Unemployment/Claims), separates `PRE_NEWS`, `RELEASE_SHOCK` (`-5` to `+5` min), and `POST_NEWS_WINDOW` (`-60` to `-5` min), measures post-release M5 breakout vs whipsaw, and scores setups (`OPPORTUNITY_HIGH`, `OPPORTUNITY_MODERATE`, `WATCHLIST_PRE_NEWS`, `WAIT_SHOCK`, `AVOID_UNCERTAIN`).
 - **Broker-Aware Position Sizing (Default 5% Risk):** Uses `min(balance, equity)` and live broker contract specs (`trade_tick_value`, `trade_tick_size`, `volume_min/step/max`), supports Cent accounts (`USC`, `CENT`, etc.), floors lot sizes so risk never exceeds target, and outputs `1:1.5`, `1:2.0`, and `1:3.0` R:R references.
+- **Guarded Semi-Auto Order Execution (Model A):** Place Market or Pending orders (`BUY_LIMIT`/`SELL_LIMIT`/`BUY_STOP`/`SELL_STOP`) on explicit user command, move SL to Breakeven in one call, partial/full close positions, or cancel pending orders — with automatic broker filling-mode fallback (`IOC` / `FOK` / `RETURN`).
 
-## Available MCP Tools
+## Available MCP Tools (13 Tools)
 
+### Analysis & Account Tools
 | Tool | Description |
 | :--- | :--- |
 | `search_symbols` | Find exact broker symbol names (e.g., `EURUSD`, `EURUSDc`, `XAUUSD`). |
@@ -21,14 +23,23 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) serve
 | `get_candles` | Fetch OHLCV candles in WIB plus `EMA20/50/200`, `RSI14`, `ATR14`, and period High/Low. |
 | `get_session_levels` | Get `PDH`/`PDL`/`PDC`, current day OHLC, and Asia/London/NY High/Low in WIB. |
 | `calculate_position_size` | Calculate safe lot size, actual risk, and R:R TP targets (default `risk_percent=5.0`). |
-| `get_account_status` | Read account balance, equity, free margin, Demo/Real/Cent mode, open positions, and forex market open status. |
+| `get_account_status` | Read balance, equity, free margin, Demo/Real/Cent mode, open positions, pending orders, trading guardrails, and forex market open status. |
 | `get_economic_news` | Fetch High/Medium impact calendar events in WIB with event type, forecast bias, phase, shock zone, and post-news currencies. |
 | `scan_calm_pairs` | Rank intraday pairs (`mode="opportunity"` or `mode="calm"`) by H1/M15 alignment, news status, and `spread_to_atr_pct`. |
 | `analyze_news_opportunity` | Evaluate a single symbol's active news catalyst, pre-news box, post-news reaction/whipsaw, confidence score (0–100), and indicative trade plan. |
 
+### Guarded Execution Tools (Model A)
+| Tool | Description |
+| :--- | :--- |
+| `place_order` | Place a Market or Pending order with mandatory SL, auto lot sizing (or capped manual lot), duplicate-position block, and `dry_run` support. |
+| `modify_position` | Update SL/TP of an open position by ticket, or move SL directly to Breakeven (`move_sl_to_breakeven=True`). |
+| `close_position` | Close an open position fully or partially (`volume=...`) by ticket. |
+| `cancel_pending_order` | Cancel an active pending order by ticket. |
+
 ## Requirements
 
 - Windows with **MetaTrader 5** desktop terminal installed and logged in
+- Enable **Algo Trading** (green button in MT5 toolbar) to use execution tools
 - Python `>= 3.12`
 - [`uv`](https://docs.astral.sh/uv/) package manager
 
@@ -45,7 +56,13 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) serve
      "mcpServers": {
        "mt5-readonly": {
          "command": "uv",
-         "args": ["--directory", "C:/path/to/mt5-mcp", "run", "python", "server.py"]
+         "args": ["--directory", "C:/path/to/mt5-mcp", "run", "python", "server.py"],
+         "env": {
+           "MT5_ENABLE_TRADING": "true",
+           "MT5_ALLOW_REAL_TRADING": "false",
+           "MT5_MAX_OPEN_POSITIONS": "2",
+           "MT5_MAX_RISK_PERCENT": "5.0"
+         }
        }
      }
    }
@@ -55,4 +72,4 @@ Read-only [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) serve
 
 ## Disclaimer
 
-This project is strictly for informational and technical analysis purposes. It does not constitute financial advice, and trading leveraged markets involves substantial risk of loss.
+This project is provided for educational and technical assistance purposes only. It does not constitute financial advice, and trading leveraged markets involves substantial risk of loss. Always test thoroughly on a **DEMO** account first.

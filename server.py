@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import time
 import urllib.error
@@ -22,6 +23,14 @@ DEFAULT_CALM_PAIRS = ["EURUSD", "AUDUSD", "USDCAD", "USDJPY", "GBPUSD"]
 REFERENCE_OFFSET_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"]
 CENT_CURRENCIES = {"USC", "EUC", "GBC", "CENT", "USX"}
 DEFAULT_RISK_PERCENT = 5.0
+
+# === GUARDRAIL EKSEKUSI ORDER (MODEL A: SEMI-AUTO) ===
+ENABLE_TRADING = os.getenv("MT5_ENABLE_TRADING", "true").strip().lower() in ("1", "true", "yes")
+ALLOW_REAL_TRADING = os.getenv("MT5_ALLOW_REAL_TRADING", "false").strip().lower() in ("1", "true", "yes")
+MAX_OPEN_POSITIONS = max(1, int(os.getenv("MT5_MAX_OPEN_POSITIONS", "2")))
+MAX_RISK_PERCENT_HARD_CAP = float(os.getenv("MT5_MAX_RISK_PERCENT", "5.0"))
+TRADE_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261207"))
+DEFAULT_DEVIATION_POINTS = 20
 INVERSE_ECONOMIC_KEYWORDS = ("unemployment", "jobless", "claims", "claimant")
 SPEECH_EVENT_KEYWORDS = (
     "speaks",
@@ -556,6 +565,106 @@ def _compute_position_sizing(
     return out
 
 
+def _check_trading_allowed(acc, term) -> str | None:
+    """Validasi keras sebelum mengirim/mengubah/menutup order di MT5."""
+    if not ENABLE_TRADING:
+        return "Eksekusi order dinonaktifkan (MT5_ENABLE_TRADING=false)."
+    if term is None or acc is None:
+        return "Info terminal atau akun MT5 tidak tersedia."
+    if not getattr(term, "trade_allowed", False):
+        return (
+            "Algo Trading di aplikasi MT5 belum aktif! "
+            "Klik tombol 'Algo Trading' (hijau) di toolbar atas MT5 lalu coba lagi."
+        )
+    if not getattr(acc, "trade_allowed", False):
+        return "Akun MT5 ini tidak mengizinkan trading otomatis (account.trade_allowed=False)."
+    if acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_REAL and not ALLOW_REAL_TRADING:
+        return (
+            "BLOCKED: Akun REAL terdeteksi. Eksekusi order dikunci hanya untuk akun DEMO secara default. "
+            "Set env MT5_ALLOW_REAL_TRADING=true jika benar-benar ingin mengaktifkan eksekusi di akun REAL."
+        )
+    return None
+
+
+def _candidate_filling_modes(info) -> list[int]:
+    """Susun daftar filling mode broker yang didukung (prioritas IOC -> FOK -> RETURN)."""
+    fm = getattr(info, "filling_mode", 0) or 0
+    modes: list[int] = []
+    if fm & 2:
+        modes.append(mt5.ORDER_FILLING_IOC)
+    if fm & 1:
+        modes.append(mt5.ORDER_FILLING_FOK)
+    for fallback in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+        if fallback not in modes:
+            modes.append(fallback)
+    return modes
+
+
+def _validate_stops_level(info, direction: str, ref_price: float, sl: float | None, tp: float | None) -> str | None:
+    """Pastikan posisi dan jarak SL/TP valid sesuai sisi arah dan trade_stops_level broker."""
+    min_stop = float(getattr(info, "trade_stops_level", 0) or 0) * float(info.point)
+    d = direction.upper()
+
+    if sl is not None and sl > 0:
+        if d == "BUY" and sl >= ref_price:
+            return f"Stop Loss BUY ({sl}) harus di bawah harga acuan ({ref_price})."
+        if d == "SELL" and sl <= ref_price:
+            return f"Stop Loss SELL ({sl}) harus di atas harga acuan ({ref_price})."
+        if min_stop > 0 and abs(ref_price - sl) + 1e-12 < min_stop:
+            return f"Jarak SL terlalu dekat (min broker {round(min_stop, info.digits)})."
+
+    if tp is not None and tp > 0:
+        if d == "BUY" and tp <= ref_price:
+            return f"Take Profit BUY ({tp}) harus di atas harga acuan ({ref_price})."
+        if d == "SELL" and tp >= ref_price:
+            return f"Take Profit SELL ({tp}) harus di bawah harga acuan ({ref_price})."
+        if min_stop > 0 and abs(tp - ref_price) + 1e-12 < min_stop:
+            return f"Jarak TP terlalu dekat (min broker {round(min_stop, info.digits)})."
+
+    return None
+
+
+def _send_order_with_filling_fallback(request: dict, info, dry_run: bool = False) -> tuple[dict, object | None, str | None]:
+    """Kirim order_check / order_send dengan fallback otomatis jika retcode INVALID_FILL (10030)."""
+    invalid_fill_code = getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030)
+    last_result = None
+    used_request = dict(request)
+
+    for fill_mode in _candidate_filling_modes(info):
+        used_request = dict(request)
+        used_request["type_filling"] = fill_mode
+        check = mt5.order_check(used_request)
+        if check is None:
+            return used_request, None, f"mt5.order_check gagal: {mt5.last_error()}"
+        if check.retcode == invalid_fill_code:
+            last_result = check
+            continue
+        if dry_run:
+            return used_request, check, None
+        if check.retcode != mt5.TRADE_RETCODE_DONE and check.retcode != 0:
+            return used_request, check, f"Validasi order ditolak broker (retcode={check.retcode}): {check.comment}"
+
+        res = mt5.order_send(used_request)
+        if res is None:
+            return used_request, None, f"mt5.order_send gagal: {mt5.last_error()}"
+        if res.retcode == invalid_fill_code:
+            last_result = res
+            continue
+        return used_request, res, None
+
+    return used_request, last_result, f"Semua filling mode ditolak broker (retcode={getattr(last_result, 'retcode', None)})."
+
+
+def _pending_order_type_label(order_type: int) -> str:
+    labels = {
+        mt5.ORDER_TYPE_BUY_LIMIT: "BUY_LIMIT",
+        mt5.ORDER_TYPE_SELL_LIMIT: "SELL_LIMIT",
+        mt5.ORDER_TYPE_BUY_STOP: "BUY_STOP",
+        mt5.ORDER_TYPE_SELL_STOP: "SELL_STOP",
+    }
+    return labels.get(order_type, str(order_type))
+
+
 @mcp.tool()
 def search_symbols(keyword: str) -> dict:
     """Cari nama simbol persis di broker MT5 (contoh keyword: 'XAU', 'BTC', 'EUR')."""
@@ -754,6 +863,7 @@ def get_account_status() -> dict:
     if acc is None:
         return {"error": "Info akun MT5 tidak tersedia."}
 
+    term = mt5.terminal_info()
     broker_offset, offset_method = _detect_broker_utc_offset()
     now_utc = datetime.now(timezone.utc)
     now_wib = now_utc.astimezone(WIB_TZ)
@@ -770,9 +880,28 @@ def get_account_status() -> dict:
             "sl": p.sl,
             "tp": p.tp,
             "profit": round(p.profit, 2),
+            "magic": p.magic,
+            "comment": p.comment,
             "time_wib": _to_local_str(p.time, "%Y-%m-%d %H:%M", broker_offset),
         }
         for p in positions_raw
+    ]
+
+    orders_raw = mt5.orders_get() or []
+    pending_orders = [
+        {
+            "ticket": o.ticket,
+            "symbol": o.symbol,
+            "type": _pending_order_type_label(o.type),
+            "volume": o.volume_current,
+            "price_open": o.price_open,
+            "sl": o.sl,
+            "tp": o.tp,
+            "magic": o.magic,
+            "comment": o.comment,
+            "time_wib": _to_local_str(o.time_setup, "%Y-%m-%d %H:%M", broker_offset),
+        }
+        for o in orders_raw
     ]
 
     out = {
@@ -787,6 +916,16 @@ def get_account_status() -> dict:
         "floating_profit": round(float(acc.profit), 2),
         "open_positions_count": len(open_positions),
         "open_positions": open_positions,
+        "pending_orders_count": len(pending_orders),
+        "pending_orders": pending_orders,
+        "trading_guardrails": {
+            "trading_enabled": ENABLE_TRADING,
+            "algo_trading_enabled_in_mt5": bool(getattr(term, "trade_allowed", False)),
+            "account_trade_allowed": bool(getattr(acc, "trade_allowed", False)),
+            "allow_real_trading": ALLOW_REAL_TRADING,
+            "max_open_positions": MAX_OPEN_POSITIONS,
+            "max_risk_percent_cap": MAX_RISK_PERCENT_HARD_CAP,
+        },
         "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
         "forex_market_open": _is_forex_market_open(now_utc),
         "broker_utc_offset": broker_offset,
@@ -1445,6 +1584,383 @@ def analyze_news_opportunity(
     else:
         base_response["reason"] = "Reaksi news tidak meyakinkan (terdeteksi whipsaw, spread lebar, atau skor keyakinan < 50). Sebaiknya menjauh."
     return base_response
+
+
+@mcp.tool()
+def place_order(
+    symbol: str,
+    direction: str,
+    stop_loss: float,
+    take_profit: float | None = None,
+    volume: float | None = None,
+    risk_percent: float = DEFAULT_RISK_PERCENT,
+    entry_price: float | None = None,
+    comment: str = "mt5-mcp",
+    dry_run: bool = False,
+) -> dict:
+    """Buka posisi Market atau Pending Order di MT5 dengan pengaman ketat (wajib SL, Demo-only default, auto lot sizing max 5% risk)."""
+    if err := _ensure_mt5():
+        return {"error": err}
+
+    acc = mt5.account_info()
+    term = mt5.terminal_info()
+    if err := _check_trading_allowed(acc, term):
+        return {"error": err}
+
+    dir_upper = (direction or "").strip().upper()
+    if dir_upper not in ("BUY", "SELL"):
+        return {"error": "Parameter 'direction' harus 'BUY' atau 'SELL'."}
+    if stop_loss is None or stop_loss <= 0:
+        return {"error": "BLOCKED: stop_loss wajib diisi (> 0) untuk keamanan modal."}
+    if risk_percent <= 0 or risk_percent > MAX_RISK_PERCENT_HARD_CAP:
+        return {
+            "error": f"BLOCKED: risk_percent ({risk_percent}%) melewati batas aman maksimal ({MAX_RISK_PERCENT_HARD_CAP}%)."
+        }
+
+    tick, info, resolved, err = _get_valid_tick(symbol)
+    if err:
+        return {"error": err}
+
+    positions = mt5.positions_get() or []
+    if len(positions) >= MAX_OPEN_POSITIONS:
+        return {
+            "error": f"BLOCKED: Jumlah posisi aktif ({len(positions)}) sudah mencapai batas MAX_OPEN_POSITIONS ({MAX_OPEN_POSITIONS})."
+        }
+
+    for pos in positions:
+        pos_dir = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+        if pos.symbol == resolved and pos_dir == dir_upper:
+            return {
+                "error": f"BLOCKED: Sudah ada posisi {dir_upper} terbuka pada {resolved} (ticket={pos.ticket}). Hindari double entry."
+            }
+
+    is_pending = entry_price is not None
+    if is_pending:
+        exec_price = round(float(entry_price), info.digits)
+        market_ref = tick.ask if dir_upper == "BUY" else tick.bid
+        if abs(exec_price - market_ref) < info.point:
+            return {
+                "error": f"entry_price ({exec_price}) sama dengan harga pasar ({market_ref}). Kosongkan entry_price untuk Market Order."
+            }
+        min_stop = float(getattr(info, "trade_stops_level", 0) or 0) * float(info.point)
+        if min_stop > 0 and abs(exec_price - market_ref) + 1e-12 < min_stop:
+            return {"error": f"Jarak pending entry terlalu dekat dari harga pasar (min broker {round(min_stop, info.digits)})."}
+        if dir_upper == "BUY":
+            order_type = mt5.ORDER_TYPE_BUY_LIMIT if exec_price < tick.ask else mt5.ORDER_TYPE_BUY_STOP
+        else:
+            order_type = mt5.ORDER_TYPE_SELL_LIMIT if exec_price > tick.bid else mt5.ORDER_TYPE_SELL_STOP
+        action = mt5.TRADE_ACTION_PENDING
+    else:
+        exec_price = round(float(tick.ask if dir_upper == "BUY" else tick.bid), info.digits)
+        order_type = mt5.ORDER_TYPE_BUY if dir_upper == "BUY" else mt5.ORDER_TYPE_SELL
+        action = mt5.TRADE_ACTION_DEAL
+
+    sl_rounded = round(float(stop_loss), info.digits)
+    tp_rounded = round(float(take_profit), info.digits) if (take_profit is not None and take_profit > 0) else 0.0
+
+    if stop_err := _validate_stops_level(info, dir_upper, exec_price, sl_rounded, tp_rounded if tp_rounded > 0 else None):
+        return {"error": stop_err}
+
+    sizing = _compute_position_sizing(resolved, info, acc, exec_price, sl_rounded, risk_percent)
+    if "error" in sizing:
+        return sizing
+
+    if volume is not None:
+        step = info.volume_step
+        step_str = f"{step:.8f}".rstrip("0")
+        vol_decimals = len(step_str.split(".")[1]) if "." in step_str else 0
+        lot = round(math.floor((float(volume) + 1e-9) / step) * step, vol_decimals)
+        if lot < info.volume_min or lot > info.volume_max:
+            return {"error": f"Volume ({lot}) di luar batas broker ({info.volume_min} - {info.volume_max})."}
+        sl_distance = abs(exec_price - sl_rounded)
+        loss_per_lot = (sl_distance / info.trade_tick_size) * info.trade_tick_value
+        used_balance = min(float(acc.balance), float(acc.equity))
+        manual_risk_amount = round(lot * loss_per_lot, 2)
+        manual_risk_pct = round((manual_risk_amount / used_balance) * 100, 2) if used_balance > 0 else 999.0
+        if manual_risk_pct > MAX_RISK_PERCENT_HARD_CAP + 0.25:
+            return {
+                "error": (
+                    f"BLOCKED: Volume manual ({lot} lot) menghasilkan risiko {manual_risk_pct}% "
+                    f"({manual_risk_amount} {acc.currency}), melebihi batas maksimal {MAX_RISK_PERCENT_HARD_CAP}%."
+                )
+            }
+        actual_risk_amount = manual_risk_amount
+        actual_risk_pct = manual_risk_pct
+    else:
+        lot = sizing["recommended_lot"]
+        if lot <= 0:
+            return {"error": sizing.get("warning") or "Lot hasil kalkulasi 0.0; order dibatalkan."}
+        actual_risk_amount = sizing["actual_risk_amount"]
+        actual_risk_pct = sizing["actual_risk_percent"]
+
+    comment_clean = re.sub(r"[^\x20-\x7E]", "", (comment or "mt5-mcp"))[:31] or "mt5-mcp"
+    request = {
+        "action": action,
+        "symbol": resolved,
+        "volume": float(lot),
+        "type": order_type,
+        "price": exec_price,
+        "sl": sl_rounded,
+        "tp": tp_rounded,
+        "deviation": DEFAULT_DEVIATION_POINTS,
+        "magic": TRADE_MAGIC_NUMBER,
+        "comment": comment_clean,
+        "type_time": mt5.ORDER_TIME_GTC,
+    }
+
+    used_req, res, send_err = _send_order_with_filling_fallback(request, info, dry_run=dry_run)
+    if send_err:
+        return {
+            "error": send_err,
+            "symbol": resolved,
+            "direction": dir_upper,
+            "requested_volume": lot,
+            "entry_price": exec_price,
+            "stop_loss": sl_rounded,
+            "take_profit": tp_rounded,
+        }
+
+    broker_offset, _ = _detect_broker_utc_offset()
+    now_wib = datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB")
+
+    if dry_run:
+        return {
+            "status": "DRY_RUN_VALID",
+            "symbol": resolved,
+            "order_mode": "PENDING" if is_pending else "MARKET",
+            "order_type": _pending_order_type_label(order_type) if is_pending else dir_upper,
+            "volume": lot,
+            "entry_price": exec_price,
+            "stop_loss": sl_rounded,
+            "take_profit": tp_rounded if tp_rounded > 0 else None,
+            "tp_references": sizing["tp_references"],
+            "estimated_risk_amount": actual_risk_amount,
+            "estimated_risk_percent": actual_risk_pct,
+            "currency": acc.currency,
+            "trade_mode": _trade_mode_label(acc.trade_mode),
+            "check_retcode": getattr(res, "retcode", None),
+            "check_comment": getattr(res, "comment", ""),
+            "margin_required": round(float(getattr(res, "margin", 0.0)), 2),
+            "margin_free_after": round(float(getattr(res, "margin_free", 0.0)), 2),
+            "time_wib": now_wib,
+        }
+
+    success_codes = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_PLACED", 10008)}
+    ok = res.retcode in success_codes
+    return {
+        "status": "EXECUTED" if ok else "REJECTED",
+        "symbol": resolved,
+        "order_mode": "PENDING" if is_pending else "MARKET",
+        "order_type": _pending_order_type_label(order_type) if is_pending else dir_upper,
+        "trade_mode": _trade_mode_label(acc.trade_mode),
+        "retcode": res.retcode,
+        "broker_comment": res.comment,
+        "order_ticket": res.order,
+        "deal_ticket": res.deal,
+        "volume": res.volume if getattr(res, "volume", 0) else lot,
+        "executed_price": res.price if getattr(res, "price", 0) else exec_price,
+        "stop_loss": sl_rounded,
+        "take_profit": tp_rounded if tp_rounded > 0 else None,
+        "tp_references": sizing["tp_references"],
+        "estimated_risk_amount": actual_risk_amount,
+        "estimated_risk_percent": actual_risk_pct,
+        "currency": acc.currency,
+        "magic": TRADE_MAGIC_NUMBER,
+        "filling_mode_used": used_req.get("type_filling"),
+        "broker_utc_offset": broker_offset,
+        "time_wib": now_wib,
+    }
+
+
+@mcp.tool()
+def modify_position(
+    ticket: int,
+    stop_loss: float | None = None,
+    take_profit: float | None = None,
+    move_sl_to_breakeven: bool = False,
+    breakeven_offset_points: int = 0,
+) -> dict:
+    """Ubah SL/TP posisi terbuka berdasarkan ticket, atau geser SL otomatis ke Breakeven (BE)."""
+    if err := _ensure_mt5():
+        return {"error": err}
+
+    acc = mt5.account_info()
+    term = mt5.terminal_info()
+    if err := _check_trading_allowed(acc, term):
+        return {"error": err}
+
+    positions = mt5.positions_get(ticket=int(ticket))
+    if not positions:
+        return {"error": f"Posisi terbuka dengan ticket {ticket} tidak ditemukan."}
+    pos = positions[0]
+
+    tick, info, resolved, err = _get_valid_tick(pos.symbol)
+    if err:
+        return {"error": err}
+
+    direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+    sign = 1 if direction == "BUY" else -1
+    market_ref = tick.bid if direction == "BUY" else tick.ask
+
+    if move_sl_to_breakeven:
+        new_sl = round(pos.price_open + sign * int(breakeven_offset_points) * info.point, info.digits)
+    elif stop_loss is not None:
+        new_sl = round(float(stop_loss), info.digits)
+    else:
+        new_sl = round(float(pos.sl), info.digits)
+
+    if take_profit is not None:
+        new_tp = round(float(take_profit), info.digits)
+    else:
+        new_tp = round(float(pos.tp), info.digits)
+
+    if new_sl <= 0:
+        return {"error": "BLOCKED: Stop Loss tidak boleh dihapus (0). Posisi wajib tetap memiliki SL."}
+
+    if stop_err := _validate_stops_level(info, direction, market_ref, new_sl, new_tp if new_tp > 0 else None):
+        if move_sl_to_breakeven:
+            return {
+                "error": f"Belum bisa geser SL ke Breakeven ({new_sl}): harga saat ini ({market_ref}) belum cukup profit. ({stop_err})"
+            }
+        return {"error": stop_err}
+
+    request = {
+        "action": mt5.TRADE_ACTION_SLTP,
+        "position": int(pos.ticket),
+        "symbol": resolved,
+        "sl": new_sl,
+        "tp": new_tp,
+    }
+    res = mt5.order_send(request)
+    if res is None:
+        return {"error": f"mt5.order_send gagal: {mt5.last_error()}"}
+
+    ok = res.retcode == mt5.TRADE_RETCODE_DONE
+    return {
+        "status": "MODIFIED" if ok else "REJECTED",
+        "ticket": pos.ticket,
+        "symbol": resolved,
+        "direction": direction,
+        "price_open": pos.price_open,
+        "old_sl": pos.sl,
+        "new_sl": new_sl,
+        "old_tp": pos.tp,
+        "new_tp": new_tp if new_tp > 0 else None,
+        "moved_to_breakeven": move_sl_to_breakeven,
+        "retcode": res.retcode,
+        "broker_comment": res.comment,
+        "time_wib": datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB"),
+    }
+
+
+@mcp.tool()
+def close_position(
+    ticket: int,
+    volume: float | None = None,
+    comment: str = "mt5-mcp-close",
+) -> dict:
+    """Tutup posisi terbuka (penuh atau partial close) berdasarkan ticket."""
+    if err := _ensure_mt5():
+        return {"error": err}
+
+    acc = mt5.account_info()
+    term = mt5.terminal_info()
+    if err := _check_trading_allowed(acc, term):
+        return {"error": err}
+
+    positions = mt5.positions_get(ticket=int(ticket))
+    if not positions:
+        return {"error": f"Posisi terbuka dengan ticket {ticket} tidak ditemukan."}
+    pos = positions[0]
+
+    tick, info, resolved, err = _get_valid_tick(pos.symbol)
+    if err:
+        return {"error": err}
+
+    if volume is None:
+        close_vol = float(pos.volume)
+    else:
+        step = info.volume_step
+        step_str = f"{step:.8f}".rstrip("0")
+        vol_decimals = len(step_str.split(".")[1]) if "." in step_str else 0
+        close_vol = round(math.floor((float(volume) + 1e-9) / step) * step, vol_decimals)
+        if close_vol < info.volume_min or close_vol > float(pos.volume) + 1e-9:
+            return {"error": f"Volume close ({close_vol}) harus di antara {info.volume_min} dan volume posisi ({pos.volume})."}
+
+    is_buy = pos.type == mt5.POSITION_TYPE_BUY
+    close_type = mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY
+    close_price = round(float(tick.bid if is_buy else tick.ask), info.digits)
+    comment_clean = re.sub(r"[^\x20-\x7E]", "", (comment or "mt5-mcp-close"))[:31] or "mt5-mcp-close"
+
+    request = {
+        "action": mt5.TRADE_ACTION_DEAL,
+        "position": int(pos.ticket),
+        "symbol": resolved,
+        "volume": float(close_vol),
+        "type": close_type,
+        "price": close_price,
+        "deviation": DEFAULT_DEVIATION_POINTS,
+        "magic": pos.magic or TRADE_MAGIC_NUMBER,
+        "comment": comment_clean,
+        "type_time": mt5.ORDER_TIME_GTC,
+    }
+
+    _, res, send_err = _send_order_with_filling_fallback(request, info, dry_run=False)
+    if send_err:
+        return {"error": send_err, "ticket": pos.ticket, "symbol": resolved}
+
+    ok = res.retcode == mt5.TRADE_RETCODE_DONE
+    return {
+        "status": "CLOSED" if ok else "REJECTED",
+        "ticket": pos.ticket,
+        "symbol": resolved,
+        "original_type": "BUY" if is_buy else "SELL",
+        "closed_volume": close_vol,
+        "remaining_volume": round(max(0.0, float(pos.volume) - close_vol), 4),
+        "close_price": res.price if getattr(res, "price", 0) else close_price,
+        "floating_profit_before_close": round(float(pos.profit), 2),
+        "deal_ticket": res.deal,
+        "retcode": res.retcode,
+        "broker_comment": res.comment,
+        "time_wib": datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB"),
+    }
+
+
+@mcp.tool()
+def cancel_pending_order(ticket: int) -> dict:
+    """Batalkan pending order (BUY_LIMIT/SELL_LIMIT/BUY_STOP/SELL_STOP) berdasarkan ticket."""
+    if err := _ensure_mt5():
+        return {"error": err}
+
+    acc = mt5.account_info()
+    term = mt5.terminal_info()
+    if err := _check_trading_allowed(acc, term):
+        return {"error": err}
+
+    orders = mt5.orders_get(ticket=int(ticket))
+    if not orders:
+        return {"error": f"Pending order dengan ticket {ticket} tidak ditemukan."}
+    order = orders[0]
+
+    request = {
+        "action": mt5.TRADE_ACTION_REMOVE,
+        "order": int(order.ticket),
+        "symbol": order.symbol,
+    }
+    res = mt5.order_send(request)
+    if res is None:
+        return {"error": f"mt5.order_send gagal: {mt5.last_error()}"}
+
+    ok = res.retcode == mt5.TRADE_RETCODE_DONE
+    return {
+        "status": "CANCELLED" if ok else "REJECTED",
+        "ticket": order.ticket,
+        "symbol": order.symbol,
+        "order_type": _pending_order_type_label(order.type),
+        "retcode": res.retcode,
+        "broker_comment": res.comment,
+        "time_wib": datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB"),
+    }
 
 
 if __name__ == "__main__":
