@@ -639,10 +639,10 @@ def _send_order_with_filling_fallback(request: dict, info, dry_run: bool = False
         if check.retcode == invalid_fill_code:
             last_result = check
             continue
-        if dry_run:
-            return used_request, check, None
         if check.retcode != mt5.TRADE_RETCODE_DONE and check.retcode != 0:
             return used_request, check, f"Validasi order ditolak broker (retcode={check.retcode}): {check.comment}"
+        if dry_run:
+            return used_request, check, None
 
         res = mt5.order_send(used_request)
         if res is None:
@@ -1612,7 +1612,7 @@ def place_order(
         return {"error": "Parameter 'direction' harus 'BUY' atau 'SELL'."}
     if stop_loss is None or stop_loss <= 0:
         return {"error": "BLOCKED: stop_loss wajib diisi (> 0) untuk keamanan modal."}
-    if risk_percent <= 0 or risk_percent > MAX_RISK_PERCENT_HARD_CAP:
+    if volume is None and (risk_percent <= 0 or risk_percent > MAX_RISK_PERCENT_HARD_CAP):
         return {
             "error": f"BLOCKED: risk_percent ({risk_percent}%) melewati batas aman maksimal ({MAX_RISK_PERCENT_HARD_CAP}%)."
         }
@@ -1622,9 +1622,14 @@ def place_order(
         return {"error": err}
 
     positions = mt5.positions_get() or []
-    if len(positions) >= MAX_OPEN_POSITIONS:
+    pending_orders = mt5.orders_get() or []
+    total_exposure_count = len(positions) + len(pending_orders)
+    if total_exposure_count >= MAX_OPEN_POSITIONS:
         return {
-            "error": f"BLOCKED: Jumlah posisi aktif ({len(positions)}) sudah mencapai batas MAX_OPEN_POSITIONS ({MAX_OPEN_POSITIONS})."
+            "error": (
+                f"BLOCKED: Total posisi aktif ({len(positions)}) + pending order ({len(pending_orders)}) = "
+                f"{total_exposure_count}, sudah mencapai batas MAX_OPEN_POSITIONS ({MAX_OPEN_POSITIONS})."
+            )
         }
 
     for pos in positions:
@@ -1632,6 +1637,13 @@ def place_order(
         if pos.symbol == resolved and pos_dir == dir_upper:
             return {
                 "error": f"BLOCKED: Sudah ada posisi {dir_upper} terbuka pada {resolved} (ticket={pos.ticket}). Hindari double entry."
+            }
+
+    for pending in pending_orders:
+        pend_dir = "BUY" if pending.type in (mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_BUY_STOP) else "SELL"
+        if pending.symbol == resolved and pend_dir == dir_upper:
+            return {
+                "error": f"BLOCKED: Sudah ada pending order {dir_upper} pada {resolved} (ticket={pending.ticket}). Hindari double entry."
             }
 
     is_pending = entry_price is not None
@@ -1661,7 +1673,8 @@ def place_order(
     if stop_err := _validate_stops_level(info, dir_upper, exec_price, sl_rounded, tp_rounded if tp_rounded > 0 else None):
         return {"error": stop_err}
 
-    sizing = _compute_position_sizing(resolved, info, acc, exec_price, sl_rounded, risk_percent)
+    effective_risk_for_sizing = min(risk_percent, MAX_RISK_PERCENT_HARD_CAP) if volume is not None else risk_percent
+    sizing = _compute_position_sizing(resolved, info, acc, exec_price, sl_rounded, effective_risk_for_sizing)
     if "error" in sizing:
         return sizing
 
@@ -1886,6 +1899,14 @@ def close_position(
         close_vol = round(math.floor((float(volume) + 1e-9) / step) * step, vol_decimals)
         if close_vol < info.volume_min or close_vol > float(pos.volume) + 1e-9:
             return {"error": f"Volume close ({close_vol}) harus di antara {info.volume_min} dan volume posisi ({pos.volume})."}
+        remaining_vol = round(float(pos.volume) - close_vol, vol_decimals)
+        if 0 < remaining_vol < info.volume_min:
+            return {
+                "error": (
+                    f"Partial close ({close_vol} lot) akan menyisakan {remaining_vol} lot yang lebih kecil dari "
+                    f"lot minimal broker ({info.volume_min}). Tutup penuh atau kurangi volume partial close."
+                )
+            }
 
     is_buy = pos.type == mt5.POSITION_TYPE_BUY
     close_type = mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY
