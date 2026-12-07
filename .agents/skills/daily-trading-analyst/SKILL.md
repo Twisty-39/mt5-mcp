@@ -16,7 +16,7 @@ Ikuti urutan langkah berikut secara berurutan menggunakan tool dari **`mt5-reado
 - Catat:
   - Apakah `forex_market_open` bernilai `true`? Jika `false` (akhir pekan), langsung beri tahu pengguna bahwa pasar forex sedang tutup dan beri saran untuk menunggu market buka Senin pagi WIB (kecuali sekadar evaluasi data penutupan Jumat).
   - Jenis akun (`trade_mode`, `currency`, `is_cent_account`), `balance`, `equity`, dan `open_positions_count`.
-  - Jika sudah ada >= 2 posisi aktif atau `floating_profit` negatif cukup besar, ingatkan pengguna agar jangan menambah risiko dulu.
+  - Jika sudah ada >= 3 posisi aktif atau `floating_profit` negatif cukup besar, ingatkan pengguna agar jangan menambah risiko dulu.
 
 ## Langkah 2: Cek Kalender Berita Ekonomi & Peluang News (WIB)
 - Panggil `get_economic_news(days_ahead=2, min_impact="Medium")`.

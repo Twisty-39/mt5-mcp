@@ -27,7 +27,7 @@ DEFAULT_RISK_PERCENT = 5.0
 # === GUARDRAIL EKSEKUSI ORDER (MODEL A: SEMI-AUTO) ===
 ENABLE_TRADING = os.getenv("MT5_ENABLE_TRADING", "true").strip().lower() in ("1", "true", "yes")
 ALLOW_REAL_TRADING = os.getenv("MT5_ALLOW_REAL_TRADING", "false").strip().lower() in ("1", "true", "yes")
-MAX_OPEN_POSITIONS = max(1, int(os.getenv("MT5_MAX_OPEN_POSITIONS", "2")))
+MAX_OPEN_POSITIONS = max(1, int(os.getenv("MT5_MAX_OPEN_POSITIONS", "3")))
 MAX_RISK_PERCENT_HARD_CAP = float(os.getenv("MT5_MAX_RISK_PERCENT", "5.0"))
 TRADE_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261207"))
 DEFAULT_DEVIATION_POINTS = 20

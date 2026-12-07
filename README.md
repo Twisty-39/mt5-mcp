@@ -2,7 +2,7 @@
 
 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server built with **FastMCP** and the official **MetaTrader 5 Python SDK**. Designed for intraday forex/commodity analysis in **WIB (UTC+7)** with automatic broker UTC offset detection, session level mapping, news opportunity gating, broker-accurate position sizing, and **hard-guarded Model A (semi-auto) order execution**.
 
-> **Safety First (Demo-Locked by Default):** Order execution tools (`place_order`, `modify_position`, `close_position`, `cancel_pending_order`) are strictly **locked to DEMO accounts by default** (`MT5_ALLOW_REAL_TRADING=false`), require a mandatory Stop Loss, enforce a hard risk cap (`5.0%`), limit max open positions (`2`), block duplicate same-direction positions on the same symbol, and support `dry_run=True`.
+> **Safety First (Demo-Locked by Default):** Order execution tools (`place_order`, `modify_position`, `close_position`, `cancel_pending_order`) are strictly **locked to DEMO accounts by default** (`MT5_ALLOW_REAL_TRADING=false`), require a mandatory Stop Loss, enforce a hard risk cap (`5.0%`), limit max open positions (`3`), block duplicate same-direction positions on the same symbol, and support `dry_run=True`.
 
 ## Features
 
@@ -60,7 +60,7 @@
          "env": {
            "MT5_ENABLE_TRADING": "true",
            "MT5_ALLOW_REAL_TRADING": "false",
-           "MT5_MAX_OPEN_POSITIONS": "2",
+           "MT5_MAX_OPEN_POSITIONS": "3",
            "MT5_MAX_RISK_PERCENT": "5.0"
          }
        }
