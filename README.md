@@ -13,20 +13,22 @@
 - **Broker-Aware Position Sizing (Default 5% Risk):** Uses `min(balance, equity)` and live broker contract specs (`trade_tick_value`, `trade_tick_size`, `volume_min/step/max`), supports Cent accounts (`USC`, `CENT`, etc.), floors lot sizes so risk never exceeds target, and outputs `1:1.5`, `1:2.0`, and `1:3.0` R:R references.
 - **Guarded Semi-Auto Order Execution (Model A):** Place Market or Pending orders (`BUY_LIMIT`/`SELL_LIMIT`/`BUY_STOP`/`SELL_STOP`) on explicit user command, move SL to Breakeven in one call, partial/full close positions, or cancel pending orders — with automatic broker filling-mode fallback (`IOC` / `FOK` / `RETURN`).
 
-## Available MCP Tools (13 Tools)
+## Available MCP Tools (15 Tools)
 
-### Analysis & Account Tools
+### Analysis, Monitoring & Performance Tools
 | Tool | Description |
 | :--- | :--- |
 | `search_symbols` | Find exact broker symbol names (e.g., `EURUSD`, `EURUSDc`, `XAUUSD`). |
 | `get_live_price` | Fetch real-time Bid, Ask, spread (points & price), and WIB timestamp. |
 | `get_candles` | Fetch OHLCV candles in WIB plus `EMA20/50/200`, `RSI14`, `ATR14`, and period High/Low. |
 | `get_session_levels` | Get `PDH`/`PDL`/`PDC`, current day OHLC, and Asia/London/NY High/Low in WIB. |
-| `calculate_position_size` | Calculate safe lot size, actual risk, and R:R TP targets (default `risk_percent=5.0`). |
+| `calculate_position_size` | Calculate margin-aware safe lot size (auto-capped at 60% free margin), actual risk, and R:R TP targets (default `risk_percent=5.0`). |
 | `get_account_status` | Read balance, equity, free margin, Demo/Real/Cent mode, open positions, pending orders, trading guardrails, and forex market open status. |
 | `get_economic_news` | Fetch High/Medium impact calendar events in WIB with event type, forecast bias, phase, shock zone, and post-news currencies. |
 | `scan_calm_pairs` | Rank intraday pairs (`mode="opportunity"` or `mode="calm"`) by H1/M15 alignment, news status, and `spread_to_atr_pct`. |
 | `analyze_news_opportunity` | Evaluate a single symbol's active news catalyst, pre-news box, post-news reaction/whipsaw, confidence score (0–100), and indicative trade plan. |
+| `check_positions_health` | Monitor open positions with live R-multiple, SL/Breakeven status, USD correlation exposure warning, and imminent news alerts. |
+| `get_trade_history` | Evaluate closed-trade performance (`Win Rate`, `Profit Factor`, `Expectancy`, `Max Drawdown`, and breakdown by symbol & WIB session). |
 
 ### Guarded Execution Tools (Model A)
 | Tool | Description |
@@ -61,7 +63,8 @@
            "MT5_ENABLE_TRADING": "true",
            "MT5_ALLOW_REAL_TRADING": "false",
            "MT5_MAX_OPEN_POSITIONS": "3",
-           "MT5_MAX_RISK_PERCENT": "5.0"
+           "MT5_MAX_RISK_PERCENT": "5.0",
+           "MT5_MAX_MARGIN_PCT": "60.0"
          }
        }
      }

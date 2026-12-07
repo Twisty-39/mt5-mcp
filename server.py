@@ -29,8 +29,10 @@ ENABLE_TRADING = os.getenv("MT5_ENABLE_TRADING", "true").strip().lower() in ("1"
 ALLOW_REAL_TRADING = os.getenv("MT5_ALLOW_REAL_TRADING", "false").strip().lower() in ("1", "true", "yes")
 MAX_OPEN_POSITIONS = max(1, int(os.getenv("MT5_MAX_OPEN_POSITIONS", "3")))
 MAX_RISK_PERCENT_HARD_CAP = float(os.getenv("MT5_MAX_RISK_PERCENT", "5.0"))
+MAX_MARGIN_UTILIZATION_PCT = float(os.getenv("MT5_MAX_MARGIN_PCT", "60.0"))
 TRADE_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261207"))
 DEFAULT_DEVIATION_POINTS = 20
+JOURNAL_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal.jsonl")
 INVERSE_ECONOMIC_KEYWORDS = ("unemployment", "jobless", "claims", "claimant")
 SPEECH_EVENT_KEYWORDS = (
     "speaks",
@@ -474,6 +476,47 @@ def _map_currency_bias_to_pair(currency: str, ccy_bias: str, base_ccy: str, quot
     return "NEUTRAL"
 
 
+def _calc_max_lot_by_margin(
+    resolved: str,
+    direction: str,
+    price: float,
+    info,
+    acc,
+    max_margin_pct: float = MAX_MARGIN_UTILIZATION_PCT,
+) -> tuple[float | None, float | None]:
+    """Hitung batas lot maksimal yang muat dalam % tertentu dari free margin akun."""
+    margin_free = getattr(acc, "margin_free", None) if acc is not None else None
+    if margin_free is None or float(margin_free) <= 0:
+        return None, None
+    order_type = mt5.ORDER_TYPE_BUY if direction.upper() == "BUY" else mt5.ORDER_TYPE_SELL
+    try:
+        margin_per_lot = mt5.order_calc_margin(order_type, resolved, 1.0, float(price))
+    except Exception:
+        return None, None
+    if margin_per_lot is None or float(margin_per_lot) <= 0:
+        return None, None
+
+    margin_budget = float(margin_free) * (max_margin_pct / 100.0)
+    raw_max = margin_budget / float(margin_per_lot)
+    step = info.volume_step
+    step_str = f"{step:.8f}".rstrip("0")
+    vol_decimals = len(step_str.split(".")[1]) if "." in step_str else 0
+    max_lot = round(math.floor((raw_max + 1e-9) / step) * step, vol_decimals)
+    max_lot = min(max_lot, info.volume_max)
+    if max_lot < info.volume_min:
+        max_lot = 0.0
+    return max_lot, round(float(margin_per_lot), 2)
+
+
+def _append_trade_journal(record: dict) -> None:
+    """Catat eksekusi/modifikasi/penutupan posisi ke file lokal journal.jsonl (best-effort)."""
+    try:
+        with open(JOURNAL_FILE_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _compute_position_sizing(
     resolved: str,
     info,
@@ -483,7 +526,7 @@ def _compute_position_sizing(
     risk_percent: float,
     balance: float | None = None,
 ) -> dict:
-    """Hitung lot, risiko aktual, dan target R:R sesuai kontrak broker."""
+    """Hitung lot, risiko aktual, batas margin, dan target R:R sesuai kontrak broker."""
     if entry_price == stop_loss:
         return {"error": "entry_price dan stop_loss tidak boleh sama."}
     if risk_percent <= 0 or risk_percent > 100:
@@ -516,6 +559,10 @@ def _compute_position_sizing(
     step_str = f"{step:.8f}".rstrip("0")
     vol_decimals = len(step_str.split(".")[1]) if "." in step_str else 0
     lots = round(math.floor((raw_lot + 1e-9) / step) * step, vol_decimals)
+    risk_based_lot = lots
+
+    direction = "BUY" if entry_price > stop_loss else "SELL"
+    sign = 1 if direction == "BUY" else -1
 
     warning = None
     if lots < info.volume_min:
@@ -529,8 +576,21 @@ def _compute_position_sizing(
         lots = info.volume_max
         warning = f"Lot dibatasi pada volume_max broker ({info.volume_max})."
 
-    direction = "BUY" if entry_price > stop_loss else "SELL"
-    sign = 1 if direction == "BUY" else -1
+    max_lot_by_margin, margin_per_lot = (None, None)
+    if balance is None:
+        max_lot_by_margin, margin_per_lot = _calc_max_lot_by_margin(resolved, direction, entry_price, info, acc)
+
+    margin_capped = False
+    if max_lot_by_margin is not None and lots > max_lot_by_margin:
+        margin_capped = True
+        lots = max_lot_by_margin
+        margin_note = (
+            f"Lot disesuaikan dari {risk_based_lot} menjadi {lots} lot agar tidak melebihi "
+            f"{MAX_MARGIN_UTILIZATION_PCT:.0f}% free margin (max_lot_by_margin={max_lot_by_margin}, "
+            f"margin/lot={margin_per_lot} {currency})."
+        )
+        warning = f"{warning} {margin_note}".strip() if warning else margin_note
+
     actual_risk = round(lots * loss_per_lot, 2)
 
     out = {
@@ -545,7 +605,11 @@ def _compute_position_sizing(
         "entry_price": entry_price,
         "stop_loss": stop_loss,
         "sl_distance_price": round(sl_distance, info.digits),
+        "risk_based_lot": risk_based_lot,
         "recommended_lot": lots,
+        "margin_capped": margin_capped,
+        "max_lot_by_margin": max_lot_by_margin,
+        "margin_per_lot": margin_per_lot,
         "actual_risk_amount": actual_risk,
         "actual_risk_percent": round((actual_risk / used_balance) * 100, 2) if lots > 0 else 0.0,
         "tp_references": {
@@ -1760,7 +1824,7 @@ def place_order(
 
     success_codes = {mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_PLACED", 10008)}
     ok = res.retcode in success_codes
-    return {
+    result = {
         "status": "EXECUTED" if ok else "REJECTED",
         "symbol": resolved,
         "order_mode": "PENDING" if is_pending else "MARKET",
@@ -1775,6 +1839,8 @@ def place_order(
         "stop_loss": sl_rounded,
         "take_profit": tp_rounded if tp_rounded > 0 else None,
         "tp_references": sizing["tp_references"],
+        "margin_capped": sizing.get("margin_capped", False) if volume is None else False,
+        "max_lot_by_margin": sizing.get("max_lot_by_margin"),
         "estimated_risk_amount": actual_risk_amount,
         "estimated_risk_percent": actual_risk_pct,
         "currency": acc.currency,
@@ -1783,6 +1849,9 @@ def place_order(
         "broker_utc_offset": broker_offset,
         "time_wib": now_wib,
     }
+    if ok:
+        _append_trade_journal({"event": "PLACE_ORDER", **result})
+    return result
 
 
 @mcp.tool()
@@ -1849,7 +1918,7 @@ def modify_position(
         return {"error": f"mt5.order_send gagal: {mt5.last_error()}"}
 
     ok = res.retcode == mt5.TRADE_RETCODE_DONE
-    return {
+    result = {
         "status": "MODIFIED" if ok else "REJECTED",
         "ticket": pos.ticket,
         "symbol": resolved,
@@ -1864,6 +1933,9 @@ def modify_position(
         "broker_comment": res.comment,
         "time_wib": datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB"),
     }
+    if ok:
+        _append_trade_journal({"event": "MODIFY_POSITION", **result})
+    return result
 
 
 @mcp.tool()
@@ -1931,7 +2003,7 @@ def close_position(
         return {"error": send_err, "ticket": pos.ticket, "symbol": resolved}
 
     ok = res.retcode == mt5.TRADE_RETCODE_DONE
-    return {
+    result = {
         "status": "CLOSED" if ok else "REJECTED",
         "ticket": pos.ticket,
         "symbol": resolved,
@@ -1945,6 +2017,9 @@ def close_position(
         "broker_comment": res.comment,
         "time_wib": datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB"),
     }
+    if ok:
+        _append_trade_journal({"event": "CLOSE_POSITION", **result})
+    return result
 
 
 @mcp.tool()
@@ -1981,6 +2056,339 @@ def cancel_pending_order(ticket: int) -> dict:
         "retcode": res.retcode,
         "broker_comment": res.comment,
         "time_wib": datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB"),
+    }
+
+
+def _wib_session_bucket(hour_wib: int) -> str:
+    if 4 <= hour_wib < 7:
+        return "Sydney (04-07 WIB)"
+    if 7 <= hour_wib < 14:
+        return "Asia (07-14 WIB)"
+    if 14 <= hour_wib < 19:
+        return "London (14-19 WIB)"
+    if 19 <= hour_wib < 23:
+        return "London-NY Overlap (19-23 WIB)"
+    return "NY Late (23-04 WIB)"
+
+
+@mcp.tool()
+def check_positions_health() -> dict:
+    """Pantau kesehatan semua posisi terbuka: R-multiple, status SL/Breakeven, rekomendasi aksi, korelasi USD, dan peringatan news."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    acc = mt5.account_info()
+    if acc is None:
+        return {"error": "Info akun MT5 tidak tersedia."}
+
+    broker_offset, offset_method = _detect_broker_utc_offset()
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc.astimezone(WIB_TZ)
+    positions_raw = mt5.positions_get() or []
+
+    raw_news, _ = _fetch_raw_news()
+    imminent_news_by_ccy: dict[str, list[dict]] = {}
+    if raw_news:
+        for ev in raw_news:
+            classified = _classify_news_event(ev, now_wib)
+            if classified is None or classified["impact"] not in ("High", "Medium"):
+                continue
+            mins = classified["minutes_from_now"]
+            if -30 <= mins <= 120:
+                ccy = classified["currency"].upper()
+                if ccy:
+                    imminent_news_by_ccy.setdefault(ccy, []).append(_public_news_item(classified))
+
+    items: list[dict] = []
+    long_usd_total = 0
+    short_usd_total = 0
+    long_usd_active_risk = 0
+    short_usd_active_risk = 0
+    be_ready_tickets: list[int] = []
+
+    for pos in positions_raw:
+        direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
+        sign = 1 if direction == "BUY" else -1
+        tick, info, resolved, tick_err = _get_valid_tick(pos.symbol)
+        sym_name = resolved or pos.symbol
+        base_ccy, quote_ccy = _extract_symbol_currencies(sym_name)
+
+        imminent_news = (
+            imminent_news_by_ccy.get(base_ccy, [])
+            + imminent_news_by_ccy.get(quote_ccy, [])
+            + imminent_news_by_ccy.get("ALL", [])
+        )
+
+        if tick_err or tick is None or info is None:
+            items.append(
+                {
+                    "ticket": pos.ticket,
+                    "symbol": sym_name,
+                    "direction": direction,
+                    "volume": pos.volume,
+                    "price_open": pos.price_open,
+                    "sl": pos.sl,
+                    "tp": pos.tp,
+                    "profit": round(float(pos.profit), 2),
+                    "error": tick_err or "Tick tidak tersedia.",
+                    "imminent_news": imminent_news,
+                }
+            )
+            continue
+
+        current_price = float(tick.bid if direction == "BUY" else tick.ask)
+        pip_size = info.point * (10 if info.digits in (3, 5) else 1)
+        price_move = (current_price - float(pos.price_open)) * sign
+        pips_pnl = round(price_move / pip_size, 1) if pip_size > 0 else 0.0
+
+        sl_val = float(pos.sl)
+        tp_val = float(pos.tp)
+        open_val = float(pos.price_open)
+
+        if sl_val <= 0:
+            sl_status = "NO_SL_DANGER"
+            r_multiple = None
+        elif (direction == "BUY" and sl_val >= open_val - info.point) or (
+            direction == "SELL" and sl_val <= open_val + info.point
+        ):
+            sl_status = "BREAKEVEN_OR_PROFIT_LOCKED"
+            r_multiple = None
+        else:
+            sl_status = "ACTIVE_RISK"
+            sl_dist = abs(open_val - sl_val)
+            r_multiple = round(price_move / sl_dist, 2) if sl_dist > 0 else None
+
+        if base_ccy == "USD":
+            usd_side = "LONG_USD" if direction == "BUY" else "SHORT_USD"
+        elif quote_ccy == "USD":
+            usd_side = "SHORT_USD" if direction == "BUY" else "LONG_USD"
+        else:
+            usd_side = "NON_USD"
+
+        if usd_side == "LONG_USD":
+            long_usd_total += 1
+            if sl_status != "BREAKEVEN_OR_PROFIT_LOCKED":
+                long_usd_active_risk += 1
+        elif usd_side == "SHORT_USD":
+            short_usd_total += 1
+            if sl_status != "BREAKEVEN_OR_PROFIT_LOCKED":
+                short_usd_active_risk += 1
+
+        if sl_status == "NO_SL_DANGER":
+            action_hint = "URGENT: Pasang Stop Loss segera dengan modify_position!"
+        elif sl_status == "BREAKEVEN_OR_PROFIT_LOCKED":
+            action_hint = "Aman (SL sudah di BE/profit). Biarkan menuju TP atau pertimbangkan partial close."
+        elif r_multiple is not None and r_multiple >= 1.0:
+            action_hint = "Sudah profit >= +1.0R! Pertimbangkan geser SL ke Breakeven (modify_position) atau partial close."
+            be_ready_tickets.append(pos.ticket)
+        elif imminent_news:
+            action_hint = "WASPADA: Ada news High/Medium mendekat (-30 s/d +120 menit) pada pair ini."
+        elif r_multiple is not None and r_multiple <= -0.7:
+            action_hint = "Mendekati SL (<= -0.7R). Disiplin biarkan SL bekerja, jangan geser SL menjauh."
+        else:
+            action_hint = "Pantau normal sesuai rencana SL/TP."
+
+        items.append(
+            {
+                "ticket": pos.ticket,
+                "symbol": sym_name,
+                "direction": direction,
+                "volume": pos.volume,
+                "price_open": open_val,
+                "current_price": round(current_price, info.digits),
+                "sl": sl_val if sl_val > 0 else None,
+                "tp": tp_val if tp_val > 0 else None,
+                "pips_pnl": pips_pnl,
+                "profit": round(float(pos.profit), 2),
+                "r_multiple": r_multiple,
+                "sl_status": sl_status,
+                "usd_exposure": usd_side,
+                "action_hint": action_hint,
+                "imminent_news": imminent_news,
+                "time_wib": _to_local_str(pos.time, "%Y-%m-%d %H:%M", broker_offset),
+            }
+        )
+
+    usd_warning = None
+    if long_usd_active_risk >= 2:
+        usd_warning = f"Eksposur USD menumpuk: {long_usd_active_risk} posisi berisiko aktif searah LONG USD."
+    elif short_usd_active_risk >= 2:
+        usd_warning = f"Eksposur USD menumpuk: {short_usd_active_risk} posisi berisiko aktif searah SHORT USD."
+
+    margin_val = float(getattr(acc, "margin", 0.0) or 0.0)
+    margin_level = round(float(getattr(acc, "margin_level", 0.0) or 0.0), 2) if margin_val > 0 else None
+
+    return {
+        "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        "broker_utc_offset": broker_offset,
+        "offset_detection_method": offset_method,
+        "total_positions": len(items),
+        "total_floating_profit": round(float(acc.profit), 2),
+        "balance": round(float(acc.balance), 2),
+        "equity": round(float(acc.equity), 2),
+        "margin_used": round(margin_val, 2),
+        "margin_free": round(float(acc.margin_free), 2),
+        "margin_level_pct": margin_level,
+        "breakeven_ready_tickets": be_ready_tickets,
+        "usd_exposure_summary": {
+            "long_usd_total": long_usd_total,
+            "short_usd_total": short_usd_total,
+            "long_usd_active_risk": long_usd_active_risk,
+            "short_usd_active_risk": short_usd_active_risk,
+            "warning": usd_warning,
+        },
+        "positions": items,
+        "summary": "Tidak ada posisi terbuka saat ini." if not items else f"{len(items)} posisi aktif dipantau.",
+    }
+
+
+@mcp.tool()
+def get_trade_history(days: int = 7, only_bot_magic: bool = False) -> dict:
+    """Evaluasi performa riwayat trade yang sudah tutup: Win Rate, Profit Factor, Expectancy, Max Drawdown, breakdown per pair & sesi WIB."""
+    if err := _ensure_mt5():
+        return {"error": err}
+    acc = mt5.account_info()
+    if acc is None:
+        return {"error": "Info akun MT5 tidak tersedia."}
+
+    days_clamped = max(1, min(int(days), 365))
+    broker_offset, offset_method = _detect_broker_utc_offset()
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc.astimezone(WIB_TZ)
+    cutoff_utc = now_utc - timedelta(days=days_clamped)
+
+    fetch_from = (cutoff_utc - timedelta(days=1)).replace(tzinfo=None)
+    fetch_to = (now_utc + timedelta(days=2)).replace(tzinfo=None)
+    deals_raw = mt5.history_deals_get(fetch_from, fetch_to) or []
+
+    closing_entries = {
+        mt5.DEAL_ENTRY_OUT,
+        getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+        mt5.DEAL_ENTRY_INOUT,
+    }
+    trade_types = {mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL}
+
+    closed_trades: list[dict] = []
+    for d in deals_raw:
+        if d.entry not in closing_entries or d.type not in trade_types:
+            continue
+        if not d.symbol:
+            continue
+        if only_bot_magic and d.magic != TRADE_MAGIC_NUMBER:
+            continue
+        dt_utc = _to_utc(d.time, broker_offset)
+        if dt_utc < cutoff_utc:
+            continue
+
+        dt_wib = dt_utc + timedelta(hours=LOCAL_UTC_OFFSET)
+        net_pnl = round(
+            float(d.profit)
+            + float(getattr(d, "commission", 0.0) or 0.0)
+            + float(getattr(d, "swap", 0.0) or 0.0)
+            + float(getattr(d, "fee", 0.0) or 0.0),
+            2,
+        )
+        closed_trades.append(
+            {
+                "ticket": d.ticket,
+                "position_id": getattr(d, "position_id", 0),
+                "symbol": d.symbol,
+                "close_deal_type": "BUY" if d.type == mt5.DEAL_TYPE_BUY else "SELL",
+                "volume": float(d.volume),
+                "price": float(d.price),
+                "net_pnl": net_pnl,
+                "magic": d.magic,
+                "comment": d.comment,
+                "session_wib": _wib_session_bucket(dt_wib.hour),
+                "time_wib": dt_wib.strftime("%Y-%m-%d %H:%M WIB"),
+                "_sort_ts": d.time,
+            }
+        )
+
+    closed_trades.sort(key=lambda x: x["_sort_ts"])
+
+    wins = [t["net_pnl"] for t in closed_trades if t["net_pnl"] > 0]
+    losses = [t["net_pnl"] for t in closed_trades if t["net_pnl"] < 0]
+    breakevens = [t["net_pnl"] for t in closed_trades if t["net_pnl"] == 0]
+
+    total_trades = len(closed_trades)
+    total_net_pnl = round(sum(t["net_pnl"] for t in closed_trades), 2)
+    gross_profit = round(sum(wins), 2)
+    gross_loss = round(abs(sum(losses)), 2)
+
+    win_rate_pct = round((len(wins) / total_trades) * 100, 1) if total_trades > 0 else 0.0
+    if gross_loss > 0:
+        profit_factor: float | str | None = round(gross_profit / gross_loss, 2)
+    elif gross_profit > 0:
+        profit_factor = "INF"
+    else:
+        profit_factor = 0.0
+
+    avg_win = round(gross_profit / len(wins), 2) if wins else 0.0
+    avg_loss = round(-gross_loss / len(losses), 2) if losses else 0.0
+    expectancy = round(total_net_pnl / total_trades, 2) if total_trades > 0 else 0.0
+
+    cum_pnl = 0.0
+    peak_pnl = 0.0
+    max_dd = 0.0
+    by_symbol_acc: dict[str, dict] = {}
+    by_session_acc: dict[str, dict] = {}
+
+    for t in closed_trades:
+        pnl = t["net_pnl"]
+        cum_pnl += pnl
+        if cum_pnl > peak_pnl:
+            peak_pnl = cum_pnl
+        dd = peak_pnl - cum_pnl
+        if dd > max_dd:
+            max_dd = dd
+
+        sym_stat = by_symbol_acc.setdefault(t["symbol"], {"trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0})
+        sym_stat["trades"] += 1
+        sym_stat["wins"] += 1 if pnl > 0 else 0
+        sym_stat["losses"] += 1 if pnl < 0 else 0
+        sym_stat["net_pnl"] = round(sym_stat["net_pnl"] + pnl, 2)
+
+        ses_stat = by_session_acc.setdefault(t["session_wib"], {"trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0})
+        ses_stat["trades"] += 1
+        ses_stat["wins"] += 1 if pnl > 0 else 0
+        ses_stat["losses"] += 1 if pnl < 0 else 0
+        ses_stat["net_pnl"] = round(ses_stat["net_pnl"] + pnl, 2)
+
+    for bucket in (by_symbol_acc, by_session_acc):
+        for stat in bucket.values():
+            stat["win_rate_pct"] = round((stat["wins"] / stat["trades"]) * 100, 1) if stat["trades"] > 0 else 0.0
+
+    recent_public = [
+        {k: v for k, v in t.items() if k != "_sort_ts"}
+        for t in reversed(closed_trades[-30:])
+    ]
+
+    return {
+        "current_time_wib": now_wib.strftime("%Y-%m-%d %H:%M:%S WIB"),
+        "days_analyzed": days_clamped,
+        "only_bot_magic": only_bot_magic,
+        "bot_magic_number": TRADE_MAGIC_NUMBER,
+        "currency": acc.currency,
+        "broker_utc_offset": broker_offset,
+        "offset_detection_method": offset_method,
+        "performance": {
+            "total_trades": total_trades,
+            "wins": len(wins),
+            "losses": len(losses),
+            "breakeven_trades": len(breakevens),
+            "win_rate_pct": win_rate_pct,
+            "total_net_pnl": total_net_pnl,
+            "gross_profit": gross_profit,
+            "gross_loss": round(-gross_loss, 2),
+            "profit_factor": profit_factor,
+            "avg_win": avg_win,
+            "avg_loss": avg_loss,
+            "expectancy_per_trade": expectancy,
+            "max_drawdown_amount": round(max_dd, 2),
+        },
+        "by_symbol": by_symbol_acc,
+        "by_session_wib": by_session_acc,
+        "recent_trades": recent_public,
     }
 
 

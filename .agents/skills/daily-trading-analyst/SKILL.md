@@ -69,4 +69,5 @@ Sajikan jawaban dalam bahasa Indonesia yang ringkas, mudah dipahami pemula, tanp
   - Gunakan `place_order(...)` (bisa `dry_run=True` dulu bila pengguna ingin simulasi margin/cek broker, atau langsung eksekusi di akun Demo).
   - Gunakan `modify_position(ticket, move_sl_to_breakeven=True)` untuk menggeser SL ke Breakeven saat sudah profit.
   - Gunakan `close_position(ticket, volume=...)` untuk tutup penuh atau *partial close*, dan `cancel_pending_order(ticket)` untuk membatalkan pending order.
+  - Gunakan `check_positions_health()` saat pengguna ingin memantau posisi aktif (R-multiple, kesiapan BE, korelasi USD, news mendekat) dan `get_trade_history(days=7)` untuk evaluasi profitabilitas strategi.
   - Selalu laporkan kembali `order_ticket` / `deal_ticket`, harga eksekusi, volume, SL, TP, dan estimasi risiko.
