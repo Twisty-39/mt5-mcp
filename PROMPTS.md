@@ -12,13 +12,13 @@ Kumpulan prompt copy-paste untuk menjalankan analisa harian, cek peluang news, s
 
 ---
 
-## 1. Master Prompt "All-in-One" *(1x Klik Saat Buka Sesi: 07:30, 14:30, 19:30 WIB)*
+## 1. Master Prompt "All-in-One" *(1x Klik Saat Buka Sesi: 07:30 atau 14:00 WIB)*
 
 ```text
 Lakukan briefing sesi sekarang pakai mt5-readonly:
-1. Cek kesehatan posisi aktif (check_positions_health) — beri tahu kalau ada yang siap BE.
-2. Cek jadwal news terdekat (WIB) dan peluang news bila ada.
-3. Jika slot posisi masih tersedia dan eksposur USD aman, pindai pair mayor mode opportunity lalu berikan 1 Kartu Setup Harian terbaik (jangan eksekusi sebelum saya setujui).
+1. Cek kesehatan posisi aktif (check_positions_health) — beri tahu kalau ada yang siap Partial TP1 (+0.65R) atau BE (+1R).
+2. Cek jadwal news terdekat (WIB) dan status batas rugi harian.
+3. Pindai pair mayor mode opportunity dengan strategi v2.0 (H1 Donchian20 + London Asia-Box) lalu berikan 1 Kartu Setup Harian terbaik yang ringkas (jangan eksekusi sebelum saya setujui).
 ```
 
 ---
@@ -53,18 +53,18 @@ Cek jadwal news High/Medium hari ini lalu jalankan analyze_news_opportunity untu
 
 ### A. Simulasi dulu tanpa buka posisi (`dry_run=True`)
 ```text
-Jalankan simulasi dry_run=True untuk [BUY/SELL] [PAIR] dengan SL [ANGKA_SL] dan TP [ANGKA_TP] (risiko default 5% / margin-aware). Tampilkan lot, estimasi risiko, dan sisa free margin-nya.
+Jalankan simulasi dry_run=True untuk [BUY/SELL] [PAIR] dengan SL [ANGKA_SL] dan TP [ANGKA_TP] (risiko default 2% / margin-aware). Tampilkan lot, estimasi risiko, dan sisa free margin-nya.
 ```
 
 ### B. Eksekusi Market Order nyata
 ```text
-Eksekusi sekarang [BUY/SELL] [PAIR] dengan SL [ANGKA_SL] dan TP [ANGKA_TP] pakai lot otomatis.
+Eksekusi sekarang [BUY/SELL] [PAIR] dengan SL [ANGKA_SL] dan TP [ANGKA_TP] pakai lot otomatis (risiko 2%).
 ```
 *(Jika ingin lot tertentu, tambahkan: `...pakai volume [JUMLAH] lot.`)*
 
 ### C. Pasang Pending Order (`Limit` / `Stop` otomatis)
 ```text
-Pasang pending order [BUY/SELL] [PAIR] di harga entry [ANGKA_ENTRY], SL [ANGKA_SL], TP [ANGKA_TP] dengan risiko 5%.
+Pasang pending order [BUY/SELL] [PAIR] di harga entry [ANGKA_ENTRY], SL [ANGKA_SL], TP [ANGKA_TP] dengan risiko 2%.
 ```
 
 ---
@@ -116,8 +116,9 @@ Jalankan get_trade_history untuk 7 hari terakhir (dan bandingkan juga khusus onl
 | :--- | :--- | :--- |
 | `MT5_ALLOW_REAL_TRADING` | `false` | Mengunci eksekusi hanya untuk akun **DEMO** |
 | `MT5_ENABLE_TRADING` | `true` | Sakelar utama mengaktifkan/mematikan tool eksekusi |
-| `MT5_MAX_RISK_PERCENT` | `5.0` | Batas keras risiko maksimal per trade |
+| `MT5_MAX_RISK_PERCENT` | `5.0` | Batas keras risiko maksimal per trade (default sizing `2.0%`) |
 | `MT5_MAX_MARGIN_PCT` | `60.0` | Batas maksimal penggunaan free margin per order (anti `10019 No money`) |
+| `MT5_MAX_DAILY_LOSS_PCT` | `4.0` | Daily Circuit Breaker: otomatis blokir entry baru jika rugi hari ini >= 4% |
 | `MT5_MAX_OPEN_POSITIONS` | `3` | Batas total posisi terbuka + pending order |
 | **Mandatory SL** | Wajib `> 0` | Menolak order baru atau modifikasi tanpa Stop Loss |
 | **Anti-Double Entry** | Aktif | Memblokir duplikat posisi/pending searah di simbol yang sama |

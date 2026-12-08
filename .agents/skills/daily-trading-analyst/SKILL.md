@@ -1,73 +1,57 @@
 ---
 name: daily-trading-analyst
 description: >-
-  Prosedur analisis intraday harian berbasis MT5 read-only untuk akun Cent / lot kecil
-  pada pair forex mayor yang kalem, lengkap dengan filter kalender berita ekonomi (WIB)
-  dan perhitungan ukuran lot anti-MC. Gunakan setiap kali pengguna menanyakan setup bagus
-  hari ini, arah BUY/SELL, atau titik Entry, SL, dan TP.
+  Prosedur analisis intraday harian v2.0 berbasis MT5 read-only dengan Dual-Engine
+  (H1 Donchian20 Scale-Out + London Asia-Box Breakout), Session Gate WIB, Daily
+  Circuit Breaker, filter berita ekonomi, dan lot otomatis anti-MC. Gunakan setiap
+  kali pengguna menanyakan setup hari ini, arah BUY/SELL, atau titik Entry, SL, dan TP.
 ---
 
-# Daily Trading Analyst (Intraday Pair Kalem & Anti-MC)
+# Daily Trading Analyst v2.0 (Dual-Engine & Anti-MC)
 
-Ikuti urutan langkah berikut secara berurutan menggunakan tool dari **`mt5-readonly`**:
+Ikuti langkah singkat berikut secara berurutan menggunakan tool **`mt5-readonly`**:
 
-## Langkah 1: Cek Status Akun, Posisi Terbuka & Jam Market
+## Langkah 1: Cek Akun, Circuit Breaker & Status Market
 - Panggil `get_account_status()`.
-- Catat:
-  - Apakah `forex_market_open` bernilai `true`? Jika `false` (akhir pekan), langsung beri tahu pengguna bahwa pasar forex sedang tutup dan beri saran untuk menunggu market buka Senin pagi WIB (kecuali sekadar evaluasi data penutupan Jumat).
-  - Jenis akun (`trade_mode`, `currency`, `is_cent_account`), `balance`, `equity`, dan `open_positions_count`.
-  - Jika sudah ada >= 3 posisi aktif atau `floating_profit` negatif cukup besar, ingatkan pengguna agar jangan menambah risiko dulu.
+- Jika `forex_market_open == false`, langsung beri tahu market sedang tutup.
+- Catat saldo, tipe akun (`DEMO`/`REAL`), dan jumlah posisi aktif (maksimal 3).
 
-## Langkah 2: Cek Kalender Berita Ekonomi & Peluang News (WIB)
-- Panggil `get_economic_news(days_ahead=2, min_impact="Medium")`.
-- Catat `danger_currencies_now` (sedang dekat rilis), `post_news_opportunity_currencies` (baru rilis 5–60 menit lalu, berpotensi ada momentum lanjutan), serta `upcoming_high_impact_today`.
-- **Jangan otomatis menghindari semua news**: jika ada berita High/Medium aktif pada suatu mata uang (`-60` s/d `+90` menit), evaluasi dulu menggunakan `analyze_news_opportunity(symbol)`:
-  - `OPPORTUNITY_HIGH` / `OPPORTUNITY_MODERATE` → **ambil peluang** mengikuti arah reaksi bersih & tren H1.
-  - `WATCHLIST_PRE_NEWS` → tampilkan level *Pre-News Box* dan pemicu breakout-nya.
-  - `WAIT_SHOCK` (`-5` s/d `+5` menit) → tunggu 1 candle M5 selesai.
-  - `AVOID_UNCERTAIN` → **menjauh** karena *whipsaw*, spread lebar, atau pidato tak terarah.
+## Langkah 2: Pindai Pasar dengan `scan_calm_pairs(mode="opportunity")`
+- Periksa **`daily_circuit_breaker`**: jika `tripped == true` (rugi hari ini `>= 4.0%`), wajib sarankan **ISTIRAHAT / NO TRADE** sampai besok.
+- Periksa **`session_gate`**:
+  - **`LONDON_PRIME` (`14:00–18:15 WIB`):** Engine A (`H1_DONCHIAN20_SCALE`) & Engine B (`LONDON_ASIABOX_2R`) aktif.
+  - **`ASIA_SELECTIVE` (`07:30–13:59 WIB`):** Hanya Engine A (`H1_DONCHIAN20_SCALE`).
+  - **`AVOID_OVERLAP_NY` (`18:16–22:59 WIB`):** Jangan ambil setup reguler — hanya boleh evaluasi news jika ada `POST_NEWS_OPPORTUNITY`.
+  - **`AVOID_ROLLOVER` (`23:00–07:29 WIB`):** Wajib **NO TRADE**.
+- Prioritaskan pair yang sudah memicu **`v2_signal` (`BUY`/`SELL`)** dengan `news_status` bukan `RELEASE_SHOCK`/`NEWS_UNCERTAIN` dan `spread_to_atr_pct <= 25%`.
 
-## Langkah 3: Pindai Pair Peluang & Kalem
-- Panggil `scan_calm_pairs(mode="opportunity")` (atau `mode="calm"` bila ingin mencari pair yang paling tenang).
-- Cari kandidat terbaik dengan kriteria:
-  1. `alignment` adalah `ALIGNED_BULL` atau `ALIGNED_BEAR`.
-  2. `news_status` adalah `POST_NEWS_OPPORTUNITY` (dan lolos `analyze_news_opportunity`) atau `CLEAR` (atau `PRE_NEWS_WATCH` sebagai watchlist). Hindari yang berstatus `RELEASE_SHOCK` atau `NEWS_UNCERTAIN`.
-  3. `spread_to_atr_pct <= 25.0`.
-  4. `m15_rsi14` belum jenuh ekstrem berlawanan dengan arah (misal untuk BUY hindari RSI > 72; untuk SELL hindari RSI < 28).
-- Jika tidak ada satu pun pair yang memenuhi kriteria di atas, jangan memaksakan entry — rekomendasikan **TUNGGU / NO TRADE**.
+## Langkah 3: Cek Berita Ekonomi (Bila Perlu)
+- Panggil `get_economic_news(days_ahead=1, min_impact="Medium")` untuk cek jam news merah hari ini.
+- Jika ada berita aktif (`-60` s/d `+90` menit) pada pair kandidat, cek dengan `analyze_news_opportunity(symbol)`:
+  - `OPPORTUNITY_HIGH` → boleh diambil mengikuti rencana reaksi bersih.
+  - `WAIT_SHOCK` / `AVOID_UNCERTAIN` → skip pair tersebut.
 
-## Langkah 4: Verifikasi Struktur Harga (1–2 Kandidat Terbaik)
-Untuk kandidat terbaik dari Langkah 3:
-1. Panggil `get_session_levels(symbol)` untuk melihat `previous_day` (`pdh`, `pdl`) dan high/low sesi (`asia_07_15_wib`, `london_14_23_wib`, `new_york_19_04_wib`).
-2. Panggil `get_candles(symbol, "H1", 20)` dan `get_candles(symbol, "M15", 25)` untuk melihat struktur swing terakhir dan posisi harga terhadap EMA20/EMA50/EMA200.
-3. Pastikan ruang gerak menuju target TP1 (minimal 1.5x jarak SL) tidak langsung terhalang oleh `pdh`/`pdl` atau batas atas/bawah sesi hari ini.
+## Langkah 4: Validasi Level & Hitung Lot Aman (Default Risiko 2.0%)
+- Untuk kandidat terbaik (maksimal 1–2 pair), pakai angka `v2_plan` dari `scan_calm_pairs` dan cek ruang gerak dengan `get_session_levels(symbol)` agar TP1 tidak langsung menabrak PDH/PDL.
+- Hitung lot menggunakan `calculate_position_size(symbol, entry_price, stop_loss, risk_percent=2.0)` (atau pakai `risk_percent` sesuai permintaan eksplisit pengguna, maksimal `5.0%`).
+- Rencana exit:
+  - **Engine A (`H1_DONCHIAN20_SCALE`):** Partial close **60% di TP1 (`+0.65R`)**, lalu geser SL sisa 40% ke **Breakeven** menuju **TP2 (`+1.8R`)**.
+  - **Engine B (`LONDON_ASIABOX_2R`):** Target **TP2 (`+2.0R`)**, opsional BE di `+1.0R`.
+- Jika tidak ada kandidat valid, katakan jujur **TUNGGU / NO TRADE** dengan 1–2 alasan singkat.
 
-## Langkah 5: Tentukan Entry, SL, TP & Hitung Lot Aman
-- **Entry:** Gunakan harga `ask` (untuk BUY) atau `bid` (untuk SELL) dari kondisi terkini.
-- **Stop Loss (SL):** Letakkan secara logis di balik swing low/high M15 terdekat atau sekitar **1.2x – 1.5x `m15_atr14`** dari entry.
-- **Take Profit (TP):** Gunakan referensi R:R **1:1.5** sebagai TP1 (konservatif) dan **1:2.0** sebagai TP2 (optimal), disesuaikan bila ada level PDH/PDL terdekat.
-- Panggil `calculate_position_size(symbol, entry_price, stop_loss, risk_percent=5.0)` (atau gunakan sizing langsung dari `analyze_news_opportunity`, yaitu 5.0% untuk `OPPORTUNITY_HIGH` dan 2.5% untuk `OPPORTUNITY_MODERATE`). Jika `recommended_lot == 0.0` (saldo belum cukup untuk minimal lot), tampilkan `warning` dengan jujur.
-
-## Langkah 6: Format Output "Kartu Setup Harian"
-Sajikan jawaban dalam bahasa Indonesia yang ringkas, mudah dipahami pemula, tanpa jargon rumit:
-
-1. **Status Market & Berita Hari Ini (WIB):** Buka/Tutup + jam news merah terdekat (kalau ada).
-2. **Kondisi Akun:** Saldo, tipe akun (Demo/Real/Cent), dan jumlah posisi aktif.
-3. **Rekomendasi Utama:** **`BUY` / `SELL` / `TUNGGU (NO TRADE)`** beserta nama pair-nya.
-4. **Rincian Angka (jika ada setup layak):**
+## Langkah 5: Format Output "Kartu Setup Harian" (Ringkas & Mudah Dibaca)
+Sajikan dalam bahasa Indonesia sederhana, **pendek, tanpa tabel rumit**:
+1. **Status Sesi & Akun:** Jam WIB, status sesi (`London Prime` / `Asia Selektif` / `Avoid`), saldo, dan status batas rugi harian.
+2. **Keputusan:** **`BUY [PAIR]` / `SELL [PAIR]` / `TUNGGU (NO TRADE)`** + nama mesin (`H1 Donchian` / `London Asia-Box` / `News`).
+3. **Angka Siap Input (bila ada setup):**
    - **Entry:** ...
-   - **Stop Loss (SL):** ...
-   - **Take Profit 1 (TP1):** ... *(target aman)*
-   - **Take Profit 2 (TP2):** ... *(target lanjutan)*
-   - **Lot Aman (Risiko ~5%):** ... lot *(estimasi rugi maksimal jika kena SL & estimasi profit jika kena TP1/TP2)*
-5. **Alasan Singkat (maksimal 3 poin):** Arah tren H1 & M15, posisi harga terhadap level harian/sesi (atau katalis & skor keyakinan news jika ada), dan kondisi spread.
-6. **Catatan Disiplin:** Pengingat singkat untuk selalu memasang SL, tidak masuk di jendela shock `-5` s/d `+5` menit rilis, dan menjauh bila verdict `AVOID_UNCERTAIN`.
+   - **SL:** ... *(estimasi rugi ~2%)*
+   - **TP1:** ... *(Engine A: partial close 60% + geser SL ke BE)*
+   - **TP2:** ... *(target akhir)*
+   - **Lot:** ... lot
+4. **Alasan Singkat (maks 2–3 poin).**
 
-## Langkah 7: Eksekusi Order (Opsional — Hanya Atas Perintah Eksplisit Pengguna)
-- **Jangan pernah memanggil tool eksekusi secara otomatis** saat pengguna hanya meminta analisa.
-- Jika pengguna secara eksplisit menyetujui dan memerintahkan eksekusi (mis. *"eksekusi setup ini"*, *"pasang pending di ..."*, *"geser SL ke BE"*, *"close 50%"*):
-  - Gunakan `place_order(...)` (bisa `dry_run=True` dulu bila pengguna ingin simulasi margin/cek broker, atau langsung eksekusi di akun Demo).
-  - Gunakan `modify_position(ticket, move_sl_to_breakeven=True)` untuk menggeser SL ke Breakeven saat sudah profit.
-  - Gunakan `close_position(ticket, volume=...)` untuk tutup penuh atau *partial close*, dan `cancel_pending_order(ticket)` untuk membatalkan pending order.
-  - Gunakan `check_positions_health()` saat pengguna ingin memantau posisi aktif (R-multiple, kesiapan BE, korelasi USD, news mendekat) dan `get_trade_history(days=7)` untuk evaluasi profitabilitas strategi.
-  - Selalu laporkan kembali `order_ticket` / `deal_ticket`, harga eksekusi, volume, SL, TP, dan estimasi risiko.
+## Langkah 6: Eksekusi & Pantau Posisi (Hanya Atas Perintah Eksplisit)
+- **Jangan eksekusi order sebelum pengguna memerintahkan secara eksplisit.**
+- Gunakan `place_order(...)`, `modify_position(ticket, move_sl_to_breakeven=True)`, `close_position(ticket, volume=...)`, dan `cancel_pending_order(ticket)` sesuai instruksi.
+- Gunakan `check_positions_health()` untuk cek posisi yang sudah mencapai **TP1 Scale-Out (`+0.65R`)** atau **Breakeven (`+1.0R`)**, dan `get_trade_history(days=30)` untuk memantau target 30 trade Demo sebelum evaluasi pindah ke akun Real.

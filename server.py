@@ -22,7 +22,7 @@ DEFAULT_NEWS_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "All
 DEFAULT_CALM_PAIRS = ["EURUSD", "AUDUSD", "USDCAD", "USDJPY", "GBPUSD"]
 REFERENCE_OFFSET_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD"]
 CENT_CURRENCIES = {"USC", "EUC", "GBC", "CENT", "USX"}
-DEFAULT_RISK_PERCENT = 5.0
+DEFAULT_RISK_PERCENT = 2.0
 
 # === GUARDRAIL EKSEKUSI ORDER (MODEL A: SEMI-AUTO) ===
 ENABLE_TRADING = os.getenv("MT5_ENABLE_TRADING", "true").strip().lower() in ("1", "true", "yes")
@@ -30,6 +30,7 @@ ALLOW_REAL_TRADING = os.getenv("MT5_ALLOW_REAL_TRADING", "false").strip().lower(
 MAX_OPEN_POSITIONS = max(1, int(os.getenv("MT5_MAX_OPEN_POSITIONS", "3")))
 MAX_RISK_PERCENT_HARD_CAP = float(os.getenv("MT5_MAX_RISK_PERCENT", "5.0"))
 MAX_MARGIN_UTILIZATION_PCT = float(os.getenv("MT5_MAX_MARGIN_PCT", "60.0"))
+MAX_DAILY_LOSS_PCT = float(os.getenv("MT5_MAX_DAILY_LOSS_PCT", "4.0"))
 TRADE_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261207"))
 DEFAULT_DEVIATION_POINTS = 20
 JOURNAL_FILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "journal.jsonl")
@@ -305,6 +306,146 @@ def _calc_atr(highs: list[float], lows: list[float], closes: list[float], period
     for tr in trs[period:]:
         atr = (atr * (period - 1) + tr) / period
     return round(atr, 5)
+
+
+def _calc_adx(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float | None:
+    n = len(closes)
+    if n <= 2 * period:
+        return None
+    tr_list = [0.0] * n
+    pdm_list = [0.0] * n
+    mdm_list = [0.0] * n
+    for i in range(1, n):
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+        pdm_list[i] = up_move if (up_move > down_move and up_move > 0) else 0.0
+        mdm_list[i] = down_move if (down_move > up_move and down_move > 0) else 0.0
+        tr_list[i] = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1]),
+        )
+
+    sm_tr = sum(tr_list[1 : period + 1])
+    sm_pdm = sum(pdm_list[1 : period + 1])
+    sm_mdm = sum(mdm_list[1 : period + 1])
+
+    dx_vals: list[float] = []
+    if sm_tr > 0:
+        pdi = 100.0 * sm_pdm / sm_tr
+        mdi = 100.0 * sm_mdm / sm_tr
+        denom = pdi + mdi
+        dx_vals.append(100.0 * abs(pdi - mdi) / denom if denom > 0 else 0.0)
+    else:
+        dx_vals.append(0.0)
+
+    for i in range(period + 1, n):
+        sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
+        sm_pdm = sm_pdm - (sm_pdm / period) + pdm_list[i]
+        sm_mdm = sm_mdm - (sm_mdm / period) + mdm_list[i]
+        if sm_tr > 0:
+            pdi = 100.0 * sm_pdm / sm_tr
+            mdi = 100.0 * sm_mdm / sm_tr
+            denom = pdi + mdi
+            dx_vals.append(100.0 * abs(pdi - mdi) / denom if denom > 0 else 0.0)
+        else:
+            dx_vals.append(0.0)
+
+    if len(dx_vals) < period:
+        return None
+    adx = sum(dx_vals[:period]) / period
+    for dx in dx_vals[period:]:
+        adx = (adx * (period - 1) + dx) / period
+    return round(adx, 2)
+
+
+def _get_trading_session_gate(now_wib: datetime) -> dict:
+    """Filter sesi WIB v2.0 berbasis backtest 1 semester (London Prime & Asia Selective; hindari Overlap NY & Rollover)."""
+    hm = now_wib.hour * 60 + now_wib.minute
+    if 7 * 60 + 30 <= hm <= 13 * 60 + 59:
+        return {
+            "session": "ASIA_SELECTIVE",
+            "allow_regular_entry": True,
+            "allowed_engines": ["H1_DONCHIAN20_SCALE"],
+            "note": "Sesi Asia: hanya H1 Donchian(20) + ADX>=20 searah H4.",
+        }
+    if 14 * 60 <= hm <= 18 * 60 + 15:
+        return {
+            "session": "LONDON_PRIME",
+            "allow_regular_entry": True,
+            "allowed_engines": ["H1_DONCHIAN20_SCALE", "LONDON_ASIABOX_2R"],
+            "note": "Sesi terbaik (London Prime): Dual-Engine aktif.",
+        }
+    if 18 * 60 + 16 <= hm <= 22 * 60 + 59:
+        return {
+            "session": "AVOID_OVERLAP_NY",
+            "allow_regular_entry": False,
+            "allowed_engines": [],
+            "note": "Overlap NY rawan whipsaw (backtest OOS rugi di semua pair). Skip setup reguler kecuali news OPPORTUNITY_HIGH.",
+        }
+    return {
+        "session": "AVOID_ROLLOVER",
+        "allow_regular_entry": False,
+        "allowed_engines": [],
+        "note": "Jam rollover / likuiditas tipis. NO TRADE.",
+    }
+
+
+def _get_daily_circuit_breaker_status(acc, broker_offset: int, now_wib: datetime) -> dict:
+    """Hitung realized P/L hari ini (WIB) untuk menghentikan entry baru bila rugi mencapai MAX_DAILY_LOSS_PCT."""
+    now_utc = now_wib.astimezone(timezone.utc)
+    fetch_from = (now_utc - timedelta(days=2)).replace(tzinfo=None)
+    fetch_to = (now_utc + timedelta(days=2)).replace(tzinfo=None)
+    deals = mt5.history_deals_get(fetch_from, fetch_to) or []
+
+    closing_entries = {
+        mt5.DEAL_ENTRY_OUT,
+        getattr(mt5, "DEAL_ENTRY_OUT_BY", 3),
+        mt5.DEAL_ENTRY_INOUT,
+    }
+    trade_types = {mt5.DEAL_TYPE_BUY, mt5.DEAL_TYPE_SELL}
+
+    daily_net_pnl = 0.0
+    closed_count = 0
+    today_wib = now_wib.date()
+
+    for d in deals:
+        if d.entry not in closing_entries or d.type not in trade_types:
+            continue
+        if not d.symbol:
+            continue
+        dt_wib = _to_utc(d.time, broker_offset) + timedelta(hours=LOCAL_UTC_OFFSET)
+        if dt_wib.date() != today_wib:
+            continue
+        net_pnl = (
+            float(d.profit)
+            + float(getattr(d, "commission", 0.0) or 0.0)
+            + float(getattr(d, "swap", 0.0) or 0.0)
+            + float(getattr(d, "fee", 0.0) or 0.0)
+        )
+        daily_net_pnl += net_pnl
+        closed_count += 1
+
+    balance_now = float(acc.balance) if acc is not None else 0.0
+    day_start_balance = balance_now - daily_net_pnl
+    if day_start_balance <= 0:
+        day_start_balance = balance_now
+
+    daily_loss_pct = (
+        round((-daily_net_pnl / day_start_balance) * 100.0, 2)
+        if (daily_net_pnl < 0 and day_start_balance > 0)
+        else 0.0
+    )
+    tripped = daily_loss_pct >= MAX_DAILY_LOSS_PCT
+
+    return {
+        "tripped": tripped,
+        "daily_net_pnl": round(daily_net_pnl, 2),
+        "daily_loss_pct": daily_loss_pct,
+        "max_daily_loss_pct": MAX_DAILY_LOSS_PCT,
+        "closed_trades_today": closed_count,
+        "date_wib": today_wib.strftime("%Y-%m-%d"),
+    }
 
 
 def _is_cent_account(acc) -> bool:
@@ -1097,6 +1238,9 @@ def scan_calm_pairs(
     now_utc = datetime.now(timezone.utc)
     now_wib = now_utc.astimezone(WIB_TZ)
     market_open = _is_forex_market_open(now_utc)
+    acc = mt5.account_info()
+    session_gate = _get_trading_session_gate(now_wib)
+    circuit_breaker = _get_daily_circuit_breaker_status(acc, broker_offset, now_wib)
 
     raw_news, _ = _fetch_raw_news()
     active_news_by_ccy: dict[str, list[dict]] = {}
@@ -1120,6 +1264,8 @@ def scan_calm_pairs(
 
         h1_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_H1, 0, 300)
         m15_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_M15, 0, 300)
+        h4_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_H4, 0, 100)
+        d1_rates = mt5.copy_rates_from_pos(resolved, mt5.TIMEFRAME_D1, 0, 40)
         if h1_rates is None or len(h1_rates) < 55 or m15_rates is None or len(m15_rates) < 55:
             scanned.append({"pair": resolved, "error": "Data candle H1/M15 belum cukup. Buka chart di MT5 sekali."})
             continue
@@ -1152,6 +1298,71 @@ def scan_calm_pairs(
         spread_pips = round(spread_price / pip_size, 1) if pip_size > 0 else 0.0
         spread_to_atr_pct = round((spread_price / m15_atr14) * 100, 1) if m15_atr14 and m15_atr14 > 0 else 999.0
 
+        # === v2.0 Closed-Bar HTF & Dual-Engine Signal Evaluation (Zero Repainting) ===
+        h4_bias = "UNKNOWN"
+        if h4_rates is not None and len(h4_rates) >= 55:
+            h4_closed_closes = [float(r["close"]) for r in h4_rates[:-1]]
+            h4_ema20 = _calc_ema(h4_closed_closes, 20)
+            h4_ema50 = _calc_ema(h4_closed_closes, 50)
+            if h4_ema20 is not None and h4_ema50 is not None:
+                if h4_ema20 > h4_ema50:
+                    h4_bias = "BULLISH"
+                elif h4_ema20 < h4_ema50:
+                    h4_bias = "BEARISH"
+                else:
+                    h4_bias = "SIDEWAYS"
+
+        h1_closed = h1_rates[:-1]
+        h1_c_highs = [float(r["high"]) for r in h1_closed]
+        h1_c_lows = [float(r["low"]) for r in h1_closed]
+        h1_c_closes = [float(r["close"]) for r in h1_closed]
+        h1_atr14 = _calc_atr(h1_c_highs, h1_c_lows, h1_c_closes, 14)
+        h1_adx14 = _calc_adx(h1_c_highs, h1_c_lows, h1_c_closes, 14)
+        h1_donch20_high = max(h1_c_highs[-21:-1]) if len(h1_c_highs) >= 21 else None
+        h1_donch20_low = min(h1_c_lows[-21:-1]) if len(h1_c_lows) >= 21 else None
+        h1_last_close = h1_c_closes[-1] if h1_c_closes else None
+
+        d1_atr14 = None
+        if d1_rates is not None and len(d1_rates) >= 20:
+            d1_closed = d1_rates[:-1]
+            d1_atr14 = _calc_atr(
+                [float(r["high"]) for r in d1_closed],
+                [float(r["low"]) for r in d1_closed],
+                [float(r["close"]) for r in d1_closed],
+                14,
+            )
+
+        # Today's completed Asia Box (07:00..13:45 WIB) from closed M15 bars
+        asia_high: float | None = None
+        asia_low: float | None = None
+        asia_bars_count = 0
+        today_wib = now_wib.date()
+        for r in m15_rates[:-1]:
+            dt_r = _to_utc(r["time"], broker_offset) + timedelta(hours=LOCAL_UTC_OFFSET)
+            if dt_r.date() == today_wib and 7 <= dt_r.hour < 14:
+                rh = float(r["high"])
+                rl = float(r["low"])
+                asia_high = rh if asia_high is None else max(asia_high, rh)
+                asia_low = rl if asia_low is None else min(asia_low, rl)
+                asia_bars_count += 1
+
+        asia_range = (asia_high - asia_low) if (asia_high is not None and asia_low is not None) else None
+        asia_range_pips = round(asia_range / pip_size, 1) if (asia_range is not None and pip_size > 0) else None
+        asia_box_valid = bool(
+            now_wib.hour >= 14
+            and asia_bars_count >= 16
+            and asia_range is not None
+            and d1_atr14 is not None
+            and (10.0 * pip_size <= asia_range <= 0.75 * d1_atr14)
+        )
+        asia_box = {
+            "high": round(asia_high, info.digits) if asia_high is not None else None,
+            "low": round(asia_low, info.digits) if asia_low is not None else None,
+            "range_pips": asia_range_pips,
+            "bars_count": asia_bars_count,
+            "valid": asia_box_valid,
+        }
+
         ccy1, ccy2 = _extract_symbol_currencies(base_pair)
         news_warnings = (
             active_news_by_ccy.get(ccy1, [])
@@ -1180,6 +1391,92 @@ def scan_calm_pairs(
         else:
             news_status = "CLEAR"
 
+        v2_signal = "WAIT"
+        v2_engine = "NONE"
+        v2_plan: dict | None = None
+
+        can_eval_v2 = (
+            market_open
+            and not circuit_breaker["tripped"]
+            and session_gate["allow_regular_entry"]
+            and news_status not in ("RELEASE_SHOCK", "NEWS_UNCERTAIN")
+            and spread_to_atr_pct <= 25.0
+        )
+
+        # Engine A: H1_DONCHIAN20_SCALE (allowed in ASIA_SELECTIVE & LONDON_PRIME)
+        if (
+            can_eval_v2
+            and "H1_DONCHIAN20_SCALE" in session_gate["allowed_engines"]
+            and None not in (h1_adx14, h1_atr14, h1_donch20_high, h1_donch20_low, h1_last_close)
+            and h1_adx14 >= 20.0
+            and h1_atr14 > 0
+        ):
+            eng_a_dir: str | None = None
+            if h4_bias == "BULLISH" and h1_last_close > h1_donch20_high:
+                eng_a_dir = "BUY"
+            elif h4_bias == "BEARISH" and h1_last_close < h1_donch20_low:
+                eng_a_dir = "SELL"
+
+            if eng_a_dir is not None:
+                sl_dist = min(max(2.0 * h1_atr14, 12.0 * pip_size), 70.0 * pip_size)
+                entry_ref = float(tick.ask if eng_a_dir == "BUY" else tick.bid)
+                sign = 1.0 if eng_a_dir == "BUY" else -1.0
+                v2_signal = eng_a_dir
+                v2_engine = "H1_DONCHIAN20_SCALE"
+                v2_plan = {
+                    "direction": eng_a_dir,
+                    "entry_ref": round(entry_ref, info.digits),
+                    "stop_loss": round(entry_ref - sign * sl_dist, info.digits),
+                    "sl_pips": round(sl_dist / pip_size, 1) if pip_size > 0 else 0.0,
+                    "tp1_scale_60pct": round(entry_ref + sign * 0.65 * sl_dist, info.digits),
+                    "tp2_runner_1_8r": round(entry_ref + sign * 1.80 * sl_dist, info.digits),
+                    "tp_classic_2r": round(entry_ref + sign * 2.00 * sl_dist, info.digits),
+                    "management_hint": "Partial close 60% di TP1 (+0.65R) lalu geser SL sisa 40% ke Breakeven menuju TP2 (+1.8R).",
+                }
+
+        # Engine B: LONDON_ASIABOX_2R (allowed in LONDON_PRIME only, if Engine A did not trigger)
+        if (
+            can_eval_v2
+            and v2_signal == "WAIT"
+            and "LONDON_ASIABOX_2R" in session_gate["allowed_engines"]
+            and asia_box_valid
+            and asia_high is not None
+            and asia_low is not None
+            and asia_range is not None
+            and m15_atr14 is not None
+            and m15_atr14 > 0
+            and len(m15_rates) >= 2
+        ):
+            last_closed_m15 = m15_rates[-2]
+            mo = float(last_closed_m15["open"])
+            mh = float(last_closed_m15["high"])
+            ml = float(last_closed_m15["low"])
+            mc = float(last_closed_m15["close"])
+            mrng = mh - ml
+            strong_body = mrng > 0 and (abs(mc - mo) / mrng) >= 0.45
+            eng_b_dir: str | None = None
+            if strong_body:
+                if h4_bias == "BULLISH" and mc > asia_high:
+                    eng_b_dir = "BUY"
+                elif h4_bias == "BEARISH" and mc < asia_low:
+                    eng_b_dir = "SELL"
+
+            if eng_b_dir is not None:
+                sl_dist = min(max(max(1.6 * m15_atr14, 0.5 * asia_range), 8.0 * pip_size), 32.0 * pip_size)
+                entry_ref = float(tick.ask if eng_b_dir == "BUY" else tick.bid)
+                sign = 1.0 if eng_b_dir == "BUY" else -1.0
+                v2_signal = eng_b_dir
+                v2_engine = "LONDON_ASIABOX_2R"
+                v2_plan = {
+                    "direction": eng_b_dir,
+                    "entry_ref": round(entry_ref, info.digits),
+                    "stop_loss": round(entry_ref - sign * sl_dist, info.digits),
+                    "sl_pips": round(sl_dist / pip_size, 1) if pip_size > 0 else 0.0,
+                    "tp1_be_ref_1r": round(entry_ref + sign * 1.00 * sl_dist, info.digits),
+                    "tp2_target_2r": round(entry_ref + sign * 2.00 * sl_dist, info.digits),
+                    "management_hint": "Target 1:2 (TP2). Opsional geser SL ke Breakeven setelah menyentuh +1.0R; tutup sebelum rollover.",
+                }
+
         scanned.append(
             {
                 "pair": resolved,
@@ -1190,12 +1487,19 @@ def scan_calm_pairs(
                 "spread_pips": spread_pips,
                 "spread_price": spread_price,
                 "spread_to_atr_pct": spread_to_atr_pct,
+                "h4_bias": h4_bias,
                 "h1_trend": h1_trend,
                 "h1_rsi14": h1_rsi14,
+                "h1_adx14": h1_adx14,
+                "h1_atr14": h1_atr14,
                 "m15_trend": m15_trend,
                 "m15_rsi14": m15_rsi14,
                 "m15_atr14": m15_atr14,
                 "alignment": alignment,
+                "asia_box": asia_box,
+                "v2_signal": v2_signal,
+                "v2_engine": v2_engine,
+                "v2_plan": v2_plan,
                 "news_status": news_status,
                 "last_candle_time_wib": _to_local_str(m15_rates[-1]["time"], "%Y-%m-%d %H:%M", broker_offset),
                 "news_warnings": news_warnings,
@@ -1204,28 +1508,33 @@ def scan_calm_pairs(
 
     def _sort_key(item: dict):
         if "error" in item:
-            return (5, 999.0)
+            return (6, 999.0)
+        has_v2 = item.get("v2_signal") in ("BUY", "SELL")
         is_aligned = item["alignment"].startswith("ALIGNED_")
         ns = item["news_status"]
         if mode_norm == "calm":
-            if is_aligned and ns == "CLEAR":
+            if has_v2 and ns == "CLEAR":
                 rank = 0
-            elif is_aligned:
+            elif is_aligned and ns == "CLEAR":
                 rank = 1
-            else:
+            elif is_aligned:
                 rank = 2
+            else:
+                rank = 3
             return (rank, item["spread_to_atr_pct"])
 
-        if not is_aligned:
-            rank = 4
-        elif ns == "POST_NEWS_OPPORTUNITY":
+        if has_v2:
             rank = 0
-        elif ns == "CLEAR":
+        elif ns == "POST_NEWS_OPPORTUNITY":
             rank = 1
-        elif ns == "PRE_NEWS_WATCH":
+        elif is_aligned and ns == "CLEAR":
             rank = 2
-        else:
+        elif is_aligned and ns == "PRE_NEWS_WATCH":
             rank = 3
+        elif is_aligned:
+            rank = 4
+        else:
+            rank = 5
         return (rank, item["spread_to_atr_pct"])
 
     scanned.sort(key=_sort_key)
@@ -1237,6 +1546,8 @@ def scan_calm_pairs(
         "broker_utc_offset": broker_offset,
         "offset_detection_method": offset_method,
         "risk_percent_reference": risk_percent,
+        "session_gate": session_gate,
+        "daily_circuit_breaker": circuit_breaker,
         "scanned_pairs": scanned,
     }
 
@@ -1662,7 +1973,7 @@ def place_order(
     comment: str = "mt5-mcp",
     dry_run: bool = False,
 ) -> dict:
-    """Buka posisi Market atau Pending Order di MT5 dengan pengaman ketat (wajib SL, Demo-only default, auto lot sizing max 5% risk)."""
+    """Buka posisi Market atau Pending Order di MT5 dengan pengaman ketat (wajib SL, Demo-only default, default risk 2% hard-cap 5%, Daily Circuit Breaker 4%)."""
     if err := _ensure_mt5():
         return {"error": err}
 
@@ -1670,6 +1981,18 @@ def place_order(
     term = mt5.terminal_info()
     if err := _check_trading_allowed(acc, term):
         return {"error": err}
+
+    broker_offset, _ = _detect_broker_utc_offset()
+    cb = _get_daily_circuit_breaker_status(acc, broker_offset, datetime.now(WIB_TZ))
+    if cb["tripped"]:
+        return {
+            "error": (
+                f"BLOCKED: Daily Circuit Breaker aktif — rugi hari ini {cb['daily_loss_pct']}% "
+                f"({cb['daily_net_pnl']} {acc.currency}) sudah mencapai batas harian {MAX_DAILY_LOSS_PCT}%. "
+                "Istirahat dulu sampai besok."
+            ),
+            "daily_circuit_breaker": cb,
+        }
 
     dir_upper = (direction or "").strip().upper()
     if dir_upper not in ("BUY", "SELL"):
@@ -2083,6 +2406,7 @@ def check_positions_health() -> dict:
     broker_offset, offset_method = _detect_broker_utc_offset()
     now_utc = datetime.now(timezone.utc)
     now_wib = now_utc.astimezone(WIB_TZ)
+    circuit_breaker = _get_daily_circuit_breaker_status(acc, broker_offset, now_wib)
     positions_raw = mt5.positions_get() or []
 
     raw_news, _ = _fetch_raw_news()
@@ -2104,6 +2428,7 @@ def check_positions_health() -> dict:
     long_usd_active_risk = 0
     short_usd_active_risk = 0
     be_ready_tickets: list[int] = []
+    tp1_scale_ready_tickets: list[int] = []
 
     for pos in positions_raw:
         direction = "BUY" if pos.type == mt5.POSITION_TYPE_BUY else "SELL"
@@ -2180,6 +2505,9 @@ def check_positions_health() -> dict:
         elif r_multiple is not None and r_multiple >= 1.0:
             action_hint = "Sudah profit >= +1.0R! Pertimbangkan geser SL ke Breakeven (modify_position) atau partial close."
             be_ready_tickets.append(pos.ticket)
+        elif r_multiple is not None and r_multiple >= 0.65:
+            action_hint = "Sudah profit >= +0.65R (TP1 Scale-Out)! Pertimbangkan partial close 60% + geser SL sisa 40% ke Breakeven."
+            tp1_scale_ready_tickets.append(pos.ticket)
         elif imminent_news:
             action_hint = "WASPADA: Ada news High/Medium mendekat (-30 s/d +120 menit) pada pair ini."
         elif r_multiple is not None and r_multiple <= -0.7:
@@ -2229,6 +2557,8 @@ def check_positions_health() -> dict:
         "margin_free": round(float(acc.margin_free), 2),
         "margin_level_pct": margin_level,
         "breakeven_ready_tickets": be_ready_tickets,
+        "tp1_scale_ready_tickets": tp1_scale_ready_tickets,
+        "daily_circuit_breaker": circuit_breaker,
         "usd_exposure_summary": {
             "long_usd_total": long_usd_total,
             "short_usd_total": short_usd_total,
